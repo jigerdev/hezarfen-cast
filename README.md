@@ -21,18 +21,18 @@
 
 ---
 
-## Screenshots
+## Live Preview
 
-| Universal Linux Control Window (GNOME / KDE / XFCE / Mint / Arch / Deepin) | System Tray / Panel Icon (`16×16` Native Alignment) |
-| :---: | :---: |
-| <img src="docs/screenshots/universal-control-window.webp" alt="Hezarfen Cast Control Window Interactive Demo" width="380" /> | <img src="docs/screenshots/dock-tray-aligned.png" alt="Hezarfen Cast Tray Icon" width="360" /> |
+<p align="center">
+  <img src="docs/screenshots/hero-control-demo.webp" alt="Hezarfen Cast Interactive Control Window, Smart TV WebRTC Casting & Live System Tray Demo" width="880" />
+</p>
 
-### Selectable Tray Icon Styles
+### Selectable System Tray Icons (`16×16` Native Alignment)
 
 Choose between **4 built-in `16×16` tray icon presets** (saved to `~/.config/hezarfen-cast/settings.json` and shared across both the Universal Linux Tray and the Deepin 25 Dock plugin):
 
 <p align="center">
-  <img src="docs/screenshots/icon-styles.png" alt="Hezarfen Cast Selectable System Tray Icons" width="840" />
+  <img src="docs/screenshots/tray-icons-demo.webp" alt="Hezarfen Cast Selectable System Tray Icons Animated Showcase" width="880" />
 </p>
 
 | Style ID | Preview Name | Description |
