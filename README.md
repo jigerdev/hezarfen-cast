@@ -25,7 +25,7 @@
 
 | Universal Linux Control Window (GNOME / KDE / XFCE / Mint / Arch / Deepin) | System Tray / Panel Icon (`16×16` Native Alignment) |
 | :---: | :---: |
-| <img src="docs/screenshots/universal-control-window.png" alt="Hezarfen Cast Control Window" width="380" /> | <img src="docs/screenshots/dock-tray-aligned.png" alt="Hezarfen Cast Tray Icon" width="360" /> |
+| <img src="docs/screenshots/universal-control-window.webp" alt="Hezarfen Cast Control Window Interactive Demo" width="380" /> | <img src="docs/screenshots/dock-tray-aligned.png" alt="Hezarfen Cast Tray Icon" width="360" /> |
 
 ### Selectable Tray Icon Styles
 
