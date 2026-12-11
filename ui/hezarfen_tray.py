@@ -11,6 +11,7 @@ pinned standalone launcher window (`hezarfen-cast --window`).
 
 import os
 import sys
+import json
 import time
 import signal
 import argparse
@@ -22,7 +23,7 @@ import dbus.mainloop.glib
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk, GLib
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
 
 INDICATOR_LIB = None
 try:
@@ -44,7 +45,16 @@ DBUS_IFACE = "org.hezarfen.Cast1"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(SCRIPT_DIR)
 ASSETS_DIR = os.path.join(ROOT_DIR, "assets")
+ICONS_DIR = os.path.join(ASSETS_DIR, "icons")
 DAEMON_SCRIPT = os.path.join(ROOT_DIR, "daemon", "hezarfen_daemon.py")
+SETTINGS_FILE = os.path.expanduser("~/.config/hezarfen-cast/settings.json")
+
+ICON_STYLES = [
+    ("hezarfen", "Hezarfen Badge (Default)"),
+    ("minimal", "Minimal Monochrome"),
+    ("wing", "Hezarfen Wing"),
+    ("classic", "Classic Monitor"),
+]
 
 ENGINES = [
     ("auto", "Auto (Best Engine)"),
@@ -154,6 +164,25 @@ entry, combobox button.combo {
 """
 
 
+def _load_settings():
+    try:
+        if os.path.exists(SETTINGS_FILE):
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+
+def _save_settings(data):
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
 def _resolve_icon(name, fallback_filename):
     local_path = os.path.join(ASSETS_DIR, fallback_filename)
     if os.path.exists(local_path):
@@ -161,8 +190,19 @@ def _resolve_icon(name, fallback_filename):
     return name
 
 
+def _resolve_tray_icon(style, active=False):
+    valid = {k for k, _ in ICON_STYLES}
+    st = style if style in valid else "hezarfen"
+    suffix = "-active" if active else ""
+    fname = f"tray-{st}{suffix}.svg"
+    local_path = os.path.join(ICONS_DIR, fname)
+    if os.path.exists(local_path):
+        return local_path
+    return f"hezarfen-cast-tray-{st}{suffix}"
+
+
 class HezarfenTrayApp:
-    def __init__(self, show_window=False):
+    def __init__(self, show_window=False, icon_style_override=None):
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         self.bus = dbus.SessionBus()
         self.iface = None
@@ -171,6 +211,13 @@ class HezarfenTrayApp:
         self.monitors = []
         self._updating_ui = False
         self.stream_url = "http://127.0.0.1:8989"
+        self.settings = _load_settings()
+        self.icon_style = icon_style_override or self.settings.get("tray_icon", "hezarfen")
+        if self.icon_style not in {k for k, _ in ICON_STYLES}:
+            self.icon_style = "hezarfen"
+        if icon_style_override:
+            self.settings["tray_icon"] = self.icon_style
+            _save_settings(self.settings)
 
         self._apply_css()
         self._ensure_daemon()
@@ -236,7 +283,7 @@ class HezarfenTrayApp:
     def _build_tray(self):
         self.indicator = None
         self.status_icon = None
-        idle_icon = _resolve_icon("hezarfen-cast-tray", "hezarfen-cast-tray.svg")
+        idle_icon = _resolve_tray_icon(self.icon_style, active=False)
 
         self.tray_menu = Gtk.Menu()
         self.mi_open = Gtk.MenuItem(label="Open Hezarfen Cast")
@@ -256,6 +303,16 @@ class HezarfenTrayApp:
         self.mi_stop.set_no_show_all(True)
         self.mi_stop.hide()
         self.tray_menu.append(self.mi_stop)
+
+        # Submenu to switch tray icon style anytime from right-click menu
+        mi_icons = Gtk.MenuItem(label="Tray Icon Style")
+        sub_icons = Gtk.Menu()
+        for style_id, style_lbl in ICON_STYLES:
+            item = Gtk.MenuItem(label=style_lbl)
+            item.connect("activate", lambda _w, sid=style_id: self._set_icon_style(sid))
+            sub_icons.append(item)
+        mi_icons.set_submenu(sub_icons)
+        self.tray_menu.append(mi_icons)
 
         self.tray_menu.append(Gtk.SeparatorMenuItem())
         mi_quit = Gtk.MenuItem(label="Quit Tray")
@@ -363,6 +420,22 @@ class HezarfenTrayApp:
         self.chk_audio.set_active(True)
         self.chk_audio.connect("toggled", self._on_config_changed)
         cfg_card.pack_start(self.chk_audio, False, False, 0)
+
+        row_icon = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_ic = Gtk.Label(label="Tray Icon:", xalign=0)
+        lbl_ic.set_size_request(58, -1)
+        self.img_icon_preview = Gtk.Image()
+        self.cmb_icon = Gtk.ComboBoxText()
+        for sid, slbl in ICON_STYLES:
+            self.cmb_icon.append(sid, slbl)
+        self.cmb_icon.set_active_id(self.icon_style)
+        self.cmb_icon.connect("changed", self._on_icon_combo_changed)
+        row_icon.pack_start(lbl_ic, False, False, 0)
+        row_icon.pack_start(self.img_icon_preview, False, False, 0)
+        row_icon.pack_start(self.cmb_icon, True, True, 0)
+        cfg_card.pack_start(row_icon, False, False, 0)
+        self._update_icon_preview()
+
         root.pack_start(cfg_card, False, False, 0)
 
         # 3. Devices List
@@ -492,14 +565,12 @@ class HezarfenTrayApp:
             self.btn_stop.hide()
             self.mi_stop.hide()
 
-        icon_path = _resolve_icon(
-            "hezarfen-cast-tray-active" if is_active else "hezarfen-cast-tray",
-            "hezarfen-cast-tray-active.svg" if is_active else "hezarfen-cast-tray.svg",
-        )
+        icon_path = _resolve_tray_icon(self.icon_style, active=is_active)
         if self.indicator is not None:
             self.indicator.set_icon_full(icon_path, "Hezarfen Cast")
         elif self.status_icon is not None and os.path.exists(icon_path):
             self.status_icon.set_from_file(icon_path)
+        self._update_icon_preview(is_active)
 
         self._updating_ui = True
         try:
@@ -635,6 +706,43 @@ class HezarfenTrayApp:
         except Exception:
             pass
 
+    def _update_icon_preview(self, is_active=False):
+        path = _resolve_tray_icon(self.icon_style, active=is_active)
+        if os.path.exists(path):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 20, 20, True)
+                self.img_icon_preview.set_from_pixbuf(pb)
+                return
+            except Exception:
+                pass
+        self.img_icon_preview.set_from_icon_name(path, Gtk.IconSize.MENU)
+
+    def _set_icon_style(self, style_id):
+        if style_id not in {k for k, _ in ICON_STYLES}:
+            return
+        self.icon_style = style_id
+        self.settings["tray_icon"] = style_id
+        _save_settings(self.settings)
+        self._updating_ui = True
+        try:
+            self.cmb_icon.set_active_id(style_id)
+        finally:
+            self._updating_ui = False
+        is_active = str(self.state.get("status", "idle")) in ("casting", "connecting")
+        icon_path = _resolve_tray_icon(self.icon_style, active=is_active)
+        if self.indicator is not None:
+            self.indicator.set_icon_full(icon_path, "Hezarfen Cast")
+        elif self.status_icon is not None and os.path.exists(icon_path):
+            self.status_icon.set_from_file(icon_path)
+        self._update_icon_preview(is_active)
+
+    def _on_icon_combo_changed(self, combo):
+        if self._updating_ui:
+            return
+        sid = combo.get_active_id()
+        if sid:
+            self._set_icon_style(sid)
+
     def _on_copy_url(self, btn):
         cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         cb.set_text(self.stream_url, -1)
@@ -645,10 +753,16 @@ class HezarfenTrayApp:
 def main():
     parser = argparse.ArgumentParser(description="Hezarfen Cast - Universal Linux Screen Mirroring")
     parser.add_argument("--window", action="store_true", help="Open the control window immediately")
+    parser.add_argument(
+        "--icon-style",
+        choices=[k for k, _ in ICON_STYLES],
+        default=None,
+        help="Set system tray icon style (hezarfen, minimal, wing, classic)",
+    )
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    HezarfenTrayApp(show_window=args.window)
+    HezarfenTrayApp(show_window=args.window, icon_style_override=args.icon_style)
     Gtk.main()
 
 

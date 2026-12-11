@@ -99,11 +99,12 @@ install_deps() {
 
 install_files() {
   log "Installing Hezarfen Cast into ${INSTALL_DIR}..."
-  mkdir -p "${INSTALL_DIR}"/{daemon,ui,assets,plugins} "${BIN_DIR}" "${ICON_DIR}" "${APP_DIR}" "${SYSTEMD_DIR}" "${DBUS_DIR}"
+  mkdir -p "${INSTALL_DIR}"/{daemon,ui,assets/icons,plugins} "${BIN_DIR}" "${ICON_DIR}" "${APP_DIR}" "${SYSTEMD_DIR}" "${DBUS_DIR}"
 
   cp -a "${REPO_DIR}/daemon/"*.py "${REPO_DIR}/daemon/web_receiver.html" "${INSTALL_DIR}/daemon/"
   cp -a "${REPO_DIR}/ui/hezarfen_tray.py" "${INSTALL_DIR}/ui/"
   cp -a "${REPO_DIR}/assets/"*.svg "${INSTALL_DIR}/assets/"
+  cp -a "${REPO_DIR}/assets/icons/"*.svg "${INSTALL_DIR}/assets/icons/"
   chmod +x "${INSTALL_DIR}/daemon/hezarfen_daemon.py" "${INSTALL_DIR}/ui/hezarfen_tray.py"
 
   # CLI & Desktop launcher wrapper (works from terminal, dock, panel, or app menu)
@@ -113,10 +114,13 @@ exec /usr/bin/python3 "${INSTALL_DIR}/ui/hezarfen_tray.py" "\$@"
 EOF
   chmod +x "${BIN_DIR}/hezarfen-cast"
 
-  # Scalable freedesktop icons
+  # Scalable freedesktop icons (default badge + all 4 selectable tray icon styles)
   cp -a "${REPO_DIR}/assets/hezarfen-cast.svg" "${ICON_DIR}/hezarfen-cast.svg"
   cp -a "${REPO_DIR}/assets/hezarfen-cast-tray.svg" "${ICON_DIR}/hezarfen-cast-tray.svg"
   cp -a "${REPO_DIR}/assets/hezarfen-cast-tray-active.svg" "${ICON_DIR}/hezarfen-cast-tray-active.svg"
+  for ic in "${REPO_DIR}/assets/icons/"tray-*.svg; do
+    cp -a "$ic" "${ICON_DIR}/hezarfen-cast-$(basename "$ic")"
+  done
   gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" 2>/dev/null || true
 
   # .desktop application entry (pinnable to GNOME Dash, KDE Panel, Plank, XFCE, Deepin, etc.)

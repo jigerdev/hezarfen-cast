@@ -27,6 +27,27 @@
 | :---: | :---: |
 | <img src="docs/screenshots/universal-control-window.png" alt="Hezarfen Cast Control Window" width="380" /> | <img src="docs/screenshots/dock-tray-aligned.png" alt="Hezarfen Cast Tray Icon" width="360" /> |
 
+### Selectable Tray Icon Styles
+
+Choose between **4 built-in `16×16` tray icon presets** (saved to `~/.config/hezarfen-cast/settings.json` and shared across both the Universal Linux Tray and the Deepin 25 Dock plugin):
+
+<p align="center">
+  <img src="docs/screenshots/icon-styles.png" alt="Hezarfen Cast Selectable System Tray Icons" width="840" />
+</p>
+
+| Style ID | Preview Name | Description |
+| :--- | :--- | :--- |
+| `hezarfen` *(Default)* | **Hezarfen Badge** | Signature Ottoman sapphire-blue gradient badge (turns emerald green while casting) |
+| `minimal` | **Minimal Monochrome** | Clean monochrome outline screen + cast arcs (turns blue while casting) |
+| `wing` | **Hezarfen Wing** | Stylized aerodynamic wing / wireless broadcast arcs |
+| `classic` | **Classic Monitor** | Minimalist desktop display silhouette |
+
+Switch styles anytime via:
+- **Control Window:** `Tray Icon` dropdown (live preview)
+- **System Tray:** Right-click tray icon → **Tray Icon Style**
+- **Deepin 25 Dock:** Right-click tray icon → **Switch Tray Icon**
+- **CLI / Autostart:** `hezarfen-cast --icon-style <hezarfen|minimal|wing|classic>`
+
 ---
 
 ## Why Hezarfen Cast?

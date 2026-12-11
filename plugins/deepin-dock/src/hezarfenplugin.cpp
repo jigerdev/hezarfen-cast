@@ -153,6 +153,14 @@ const QString HezarfenPlugin::itemContextMenu(const QString &itemKey)
         webItem[QStringLiteral("isActive")] = true;
         items.append(webItem);
     }
+    {
+        const QString cur = m_trayIconWidget ? m_trayIconWidget->iconStyle() : QStringLiteral("hezarfen");
+        QJsonObject iconItem;
+        iconItem[QStringLiteral("itemId")] = QStringLiteral("cycle-icon");
+        iconItem[QStringLiteral("itemText")] = trEn("Tepsi İkonunu Değiştir (%1)", "Switch Tray Icon (%1)").arg(cur);
+        iconItem[QStringLiteral("isActive")] = true;
+        items.append(iconItem);
+    }
     if (m_quickTileWidget && m_quickTileWidget->isCasting()) {
         QJsonObject stopItem;
         stopItem[QStringLiteral("itemId")] = QStringLiteral("stop");
@@ -182,6 +190,10 @@ void HezarfenPlugin::invokedMenuItem(const QString &itemKey, const QString &menu
         m_popupApplet->triggerScan();
     } else if (menuId == QStringLiteral("web")) {
         m_popupApplet->openWebReceiver();
+    } else if (menuId == QStringLiteral("cycle-icon")) {
+        if (m_trayIconWidget) {
+            m_trayIconWidget->cycleIconStyle();
+        }
     } else if (menuId == QStringLiteral("stop")) {
         m_popupApplet->stopCasting();
     }
