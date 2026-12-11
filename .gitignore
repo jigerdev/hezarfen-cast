@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+build/
+*.so
+*.o
+.DS_Store
+.serena/
+*.log
+lg_keys.json
+samsung_tokens.json

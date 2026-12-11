@@ -1,0 +1,18 @@
+[Unit]
+Description=Hezarfen Cast Native Deepin 25 Dock Plugin
+After=graphical-session.target dde-session-initialized.target hezarfen-daemon.service
+Wants=hezarfen-daemon.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+UnsetEnvironment=DDE_CURRENT_COMPOSITOR LD_LIBRARY_PATH QT_QPA_PLATFORM
+Environment=DISPLAY=:0
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=WAYLAND_DISPLAY=dockplugin
+ExecStart=/usr/libexec/trayplugin-loader -p @INSTALL_DIR@/plugins/libhezarfen-dock-plugin.so -g hezarfen -platform wayland
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=dde-session-initialized.target

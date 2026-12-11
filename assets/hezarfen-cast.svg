@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f2b5b"/>
+      <stop offset="55%" stop-color="#0a58ca"/>
+      <stop offset="100%" stop-color="#00a8e8"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#9ee8ff" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#bg)"/>
+  <!-- TV Screen outline -->
+  <path d="M13 28 V20 A4 4 0 0 1 17 16 H47 A4 4 0 0 1 51 20 V42 A4 4 0 0 1 47 46 H34"
+        fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Stylized wireless flight waves (Hezarfen wing arcs) -->
+  <path d="M13 40 A6 6 0 0 1 19 46" fill="none" stroke="url(#wing)" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M13 33 A13 13 0 0 1 26 46" fill="none" stroke="url(#wing)" stroke-width="3.4" stroke-linecap="round"/>
+  <circle cx="13.5" cy="45.5" r="2.6" fill="#ffffff"/>
+</svg>

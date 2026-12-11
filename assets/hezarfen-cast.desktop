@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hezarfen Cast
+GenericName=Wireless Screen Mirroring
+Comment=Ultra-low-latency Linux screen mirroring to Smart TVs & browsers via GPU WebRTC
+Exec=hezarfen-cast --window
+Icon=hezarfen-cast
+Terminal=false
+Categories=AudioVideo;Video;Network;Utility;
+Keywords=cast;mirror;screen;tv;chromecast;webos;miracast;dlna;webrtc;airplay;
+StartupNotify=false

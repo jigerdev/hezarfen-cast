@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Hezarfen Cast</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      background: #000;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: none;
+    }
+    #mirror-video {
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      background: #000;
+      display: block;
+    }
+    #mirror-canvas {
+      display: none;
+      background: #000;
+      object-fit: contain;
+    }
+    #toast {
+      position: fixed;
+      bottom: 28px;
+      right: 28px;
+      padding: 10px 18px;
+      background: rgba(16, 20, 28, 0.86);
+      border: 1px solid rgba(46, 204, 113, 0.45);
+      border-radius: 12px;
+      color: #f5f7fa;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      transition: opacity 0.45s ease;
+      pointer-events: none;
+      z-index: 10;
+    }
+    #toast.hidden {
+      opacity: 0;
+    }
+    #unmute-pill {
+      position: fixed;
+      bottom: 28px;
+      left: 28px;
+      padding: 10px 18px;
+      background: rgba(0, 129, 255, 0.88);
+      border-radius: 999px;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      font-weight: 600;
+      display: none;
+      cursor: pointer;
+      z-index: 12;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #2ecc71;
+      box-shadow: 0 0 8px #2ecc71;
+    }
+    .dot.warn {
+      background: #f39c12;
+      box-shadow: 0 0 8px #f39c12;
+    }
+  </style>
+</head>
+<body>
+  <video id="mirror-video" autoplay playsinline></video>
+  <canvas id="mirror-canvas"></canvas>
+  <div id="unmute-pill">Press OK / Click for Audio</div>
+  <div id="toast">
+    <span class="dot" id="toast-dot"></span>
+    <span id="toast-text">Hezarfen Cast • Connecting...</span>
+  </div>
+
+  <script>
+    // Keep Chromecast / Android TV cast_shell alive when launched via DashCast (force=True)
+    if (location.search.indexOf('cast=1') !== -1 || /CrKey/i.test(navigator.userAgent)) {
+      const castScript = document.createElement('script');
+      castScript.src = '//www.gstatic.com/cast/sdk/libs/receiver/2.0.0/cast_receiver.js';
+      castScript.onload = () => {
+        try {
+          if (window.cast && cast.receiver && cast.receiver.CastReceiverManager) {
+            const mgr = cast.receiver.CastReceiverManager.getInstance();
+            try { mgr.getCastMessageBus('urn:x-cast:es.offd.dashcast'); } catch (_) {}
+            mgr.onSenderDisconnected = () => {};
+            mgr.start({ maxInactivity: 3600, statusText: 'Hezarfen Cast' });
+          }
+        } catch (_) {}
+      };
+      document.head.appendChild(castScript);
+    }
+
+    const videoEl = document.getElementById('mirror-video');
+    const canvas = document.getElementById('mirror-canvas');
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    const toast = document.getElementById('toast');
+    const toastDot = document.getElementById('toast-dot');
+    const toastText = document.getElementById('toast-text');
+    const unmutePill = document.getElementById('unmute-pill');
+
+    let toastTimer = null;
+    let activeMode = 'none';
+    let pc = null;
+    let webrtcSessionId = null;
+    let webrtcEverConnected = false;
+    let webrtcRetryTimer = null;
+    let webrtcStatsTimer = null;
+    let statusWatchTimer = null;
+    let activeConfigEpoch = null;
+    let mseWs = null;
+    let mseSource = null;
+    let jpegWs = null;
+    let wantAudio = true;
+
+    function showToast(text, isWarn, autoHideMs) {
+      toastText.textContent = text;
+      toastDot.className = isWarn ? 'dot warn' : 'dot';
+      toast.classList.remove('hidden');
+      if (toastTimer) clearTimeout(toastTimer);
+      if (autoHideMs > 0) {
+        toastTimer = setTimeout(() => toast.classList.add('hidden'), autoHideMs);
+      }
+    }
+
+    function tryPlayVideo(el) {
+      el.muted = false;
+      const p = el.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          unmutePill.style.display = 'none';
+        }).catch(() => {
+          el.muted = true;
+          el.play().catch(() => {});
+          if (wantAudio) {
+            unmutePill.style.display = 'block';
+          }
+        });
+      }
+    }
+
+    function unmuteAndFullscreen() {
+      if (videoEl) {
+        videoEl.muted = false;
+        videoEl.play().catch(() => {});
+      }
+      unmutePill.style.display = 'none';
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      }
+    }
+
+    unmutePill.addEventListener('click', unmuteAndFullscreen);
+    document.body.addEventListener('click', unmuteAndFullscreen);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ' || e.key === 'OK' || e.keyCode === 13) {
+        unmuteAndFullscreen();
+      }
+    });
+
+    videoEl.addEventListener('resize', () => {
+      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        const tag = activeMode === 'webrtc' ? 'Hezarfen WebRTC' : 'Hezarfen MSE H.264';
+        showToast(tag + ' • ' + videoEl.videoWidth + '×' + videoEl.videoHeight, false, 2400);
+      }
+    });
+
+    function cleanupWebRTC(sendStop) {
+      if (webrtcRetryTimer) {
+        clearTimeout(webrtcRetryTimer);
+        webrtcRetryTimer = null;
+      }
+      if (webrtcStatsTimer) {
+        clearInterval(webrtcStatsTimer);
+        webrtcStatsTimer = null;
+      }
+      if (statusWatchTimer) {
+        clearInterval(statusWatchTimer);
+        statusWatchTimer = null;
+      }
+      if (sendStop && webrtcSessionId) {
+        const sid = webrtcSessionId;
+        try {
+          fetch('/api/webrtc/stop', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session_id: sid }),
+            keepalive: true,
+          }).catch(() => {});
+        } catch (_) {}
+      }
+      webrtcSessionId = null;
+      if (pc) {
+        try { pc.oniceconnectionstatechange = null; } catch (_) {}
+        try { pc.onconnectionstatechange = null; } catch (_) {}
+        try { pc.ontrack = null; } catch (_) {}
+        try { pc.close(); } catch (_) {}
+        pc = null;
+      }
+    }
+
+    function waitIceGathering(peer, maxMs) {
+      return new Promise((resolve) => {
+        if (peer.iceGatheringState === 'complete') {
+          resolve();
+          return;
+        }
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          peer.removeEventListener('icegatheringstatechange', onState);
+          resolve();
+        };
+        const onState = () => {
+          if (peer.iceGatheringState === 'complete') finish();
+        };
+        const timer = setTimeout(finish, maxMs);
+        peer.addEventListener('icegatheringstatechange', onState);
+      });
+    }
+
+    async function startWebRTC() {
+      if (typeof window.RTCPeerConnection !== 'function') {
+        startMseStream();
+        return;
+      }
+      cleanupWebRTC(false);
+      activeMode = 'webrtc';
+      canvas.style.display = 'none';
+      videoEl.style.display = 'block';
+      showToast('Hezarfen Cast • Connecting WebRTC...', true, 0);
+
+      let connectTimer = null;
+      try {
+        const res = await fetch('/api/webrtc/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          cache: 'no-store',
+        });
+        if (res.status === 410) {
+          showToast('Casting Stopped', true, 0);
+          cleanupWebRTC(false);
+          return;
+        }
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status);
+        }
+        const data = await res.json();
+        if (!data || !data.sdp || !data.session_id) {
+          throw new Error(data && data.error ? data.error : 'Empty SDP');
+        }
+        webrtcSessionId = data.session_id;
+        wantAudio = data.audio !== false;
+        activeConfigEpoch = (typeof data.config_epoch === 'number') ? data.config_epoch : null;
+
+        const peer = new RTCPeerConnection({ iceServers: [] });
+        pc = peer;
+        const remoteStream = new MediaStream();
+
+        peer.ontrack = (ev) => {
+          if (ev.track) {
+            remoteStream.addTrack(ev.track);
+          }
+          if (videoEl.srcObject !== remoteStream) {
+            videoEl.srcObject = remoteStream;
+          }
+          tryPlayVideo(videoEl);
+        };
+
+        const scheduleReconnectOrFallback = () => {
+          if (pc !== peer) return;
+          if (connectTimer) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+          }
+          cleanupWebRTC(true);
+          if (webrtcEverConnected) {
+            showToast('Reconnecting...', true, 0);
+            webrtcRetryTimer = setTimeout(startWebRTC, 450);
+          } else {
+            startMseStream();
+          }
+        };
+
+        peer.oniceconnectionstatechange = () => {
+          if (pc !== peer) return;
+          const st = peer.iceConnectionState;
+          if (st === 'connected' || st === 'completed') {
+            webrtcEverConnected = true;
+            if (connectTimer) {
+              clearTimeout(connectTimer);
+              connectTimer = null;
+            }
+            const resTxt = (videoEl.videoWidth > 0)
+              ? (' • ' + videoEl.videoWidth + '×' + videoEl.videoHeight)
+              : '';
+            showToast('Hezarfen WebRTC' + resTxt, false, 2400);
+            if (!statusWatchTimer) {
+              statusWatchTimer = setInterval(() => {
+                if (pc !== peer) return;
+                fetch('/api/status', { cache: 'no-store' })
+                  .then((r) => r.ok ? r.json() : null)
+                  .then((stObj) => {
+                    if (!stObj || pc !== peer) return;
+                    if (stObj.status === 'idle') {
+                      showToast('Casting Stopped', true, 0);
+                      cleanupWebRTC(false);
+                      return;
+                    }
+                    if (activeConfigEpoch !== null && typeof stObj.config_epoch === 'number' && stObj.config_epoch !== activeConfigEpoch) {
+                      showToast('Switching Display / Quality...', true, 0);
+                      cleanupWebRTC(true);
+                      webrtcRetryTimer = setTimeout(startWebRTC, 180);
+                    }
+                  })
+                  .catch(() => {});
+              }, 1200);
+            }
+            if (!webrtcStatsTimer && typeof peer.getStats === 'function') {
+              webrtcStatsTimer = setInterval(() => {
+                if (pc !== peer) return;
+                peer.getStats().then((report) => {
+                  const s = {};
+                  report.forEach((r) => {
+                    if (r.type === 'inbound-rtp' && r.kind === 'video') {
+                      s.fps = r.framesPerSecond;
+                      s.dec = r.framesDecoded;
+                      s.drop = r.framesDropped;
+                      s.lost = r.packetsLost;
+                      s.nack = r.nackCount;
+                      s.pli = r.pliCount;
+                      s.frz = r.freezeCount;
+                      s.impl = r.decoderImplementation;
+                      s.res = (r.frameWidth || 0) + 'x' + (r.frameHeight || 0);
+                    }
+                  });
+                  if (Object.keys(s).length > 0) {
+                    fetch('/api/webrtc/stats', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify(s),
+                    }).catch(() => {});
+                  }
+                }).catch(() => {});
+              }, 4000);
+            }
+          } else if (st === 'failed' || st === 'closed') {
+            scheduleReconnectOrFallback();
+          } else if (st === 'disconnected') {
+            setTimeout(() => {
+              if (pc === peer && (peer.iceConnectionState === 'disconnected' || peer.iceConnectionState === 'failed')) {
+                scheduleReconnectOrFallback();
+              }
+            }, 1800);
+          }
+        };
+
+        await peer.setRemoteDescription({ type: 'offer', sdp: data.sdp });
+        const answer = await peer.createAnswer();
+        await peer.setLocalDescription(answer);
+        await waitIceGathering(peer, 1200);
+
+        const ansRes = await fetch('/api/webrtc/answer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: webrtcSessionId,
+            sdp: peer.localDescription.sdp,
+          }),
+          cache: 'no-store',
+        });
+        if (!ansRes.ok) {
+          throw new Error('Answer HTTP ' + ansRes.status);
+        }
+
+        connectTimer = setTimeout(() => {
+          if (pc === peer && !webrtcEverConnected) {
+            scheduleReconnectOrFallback();
+          }
+        }, 4000);
+      } catch (_) {
+        cleanupWebRTC(true);
+        if (webrtcEverConnected) {
+          showToast('Waiting for Stream...', true, 0);
+          webrtcRetryTimer = setTimeout(startWebRTC, 1200);
+        } else {
+          startMseStream();
+        }
+      }
+    }
+
+    function cleanupMse() {
+      if (mseWs) {
+        try { mseWs.onclose = null; mseWs.onerror = null; mseWs.close(); } catch (_) {}
+        mseWs = null;
+      }
+      if (mseSource && mseSource.readyState === 'open') {
+        try { mseSource.endOfStream(); } catch (_) {}
+      }
+      mseSource = null;
+    }
+
+    function startMseStream() {
+      cleanupWebRTC(false);
+      cleanupMse();
+
+      const MS = window.MediaSource || window.WebKitMediaSource;
+      const mimeAV = 'video/mp4; codecs="avc1.4d402a,mp4a.40.2"';
+      const mimeV = 'video/mp4; codecs="avc1.4d402a"';
+      if (!MS || (!MS.isTypeSupported(mimeAV) && !MS.isTypeSupported(mimeV))) {
+        startJpegFallback();
+        return;
+      }
+
+      activeMode = 'mse';
+      canvas.style.display = 'none';
+      videoEl.style.display = 'block';
+      videoEl.srcObject = null;
+      showToast('Hezarfen MSE H.264 • Connecting...', true, 0);
+
+      const ms = new MS();
+      mseSource = ms;
+      const objUrl = URL.createObjectURL(ms);
+      videoEl.src = objUrl;
+
+      let gotBytes = false;
+      const failTimer = setTimeout(() => {
+        if (!gotBytes && activeMode === 'mse') {
+          cleanupMse();
+          startJpegFallback();
+        }
+      }, 4500);
+
+      ms.addEventListener('sourceopen', () => {
+        const mime = MS.isTypeSupported(mimeAV) ? mimeAV : mimeV;
+        let sb;
+        try {
+          sb = ms.addSourceBuffer(mime);
+          sb.mode = 'segments';
+        } catch (_) {
+          clearTimeout(failTimer);
+          cleanupMse();
+          startJpegFallback();
+          return;
+        }
+
+        const queue = [];
+        let appending = false;
+
+        function pump() {
+          if (appending || sb.updating || queue.length === 0 || ms.readyState !== 'open') return;
+          appending = true;
+          const chunk = queue.shift();
+          try {
+            sb.appendBuffer(chunk);
+          } catch (_) {
+            appending = false;
+            queue.length = 0;
+          }
+        }
+
+        sb.addEventListener('updateend', () => {
+          appending = false;
+          try {
+            if (videoEl.buffered.length > 0) {
+              const start = videoEl.buffered.start(0);
+              const end = videoEl.buffered.end(videoEl.buffered.length - 1);
+              if (end - videoEl.currentTime > 0.65) {
+                videoEl.currentTime = Math.max(start, end - 0.15);
+              }
+              if (videoEl.currentTime - start > 6.0 && !sb.updating) {
+                sb.remove(start, videoEl.currentTime - 2.0);
+                return;
+              }
+            }
+          } catch (_) {}
+          pump();
+        });
+
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(proto + '//' + location.host + '/ws-fmp4');
+        ws.binaryType = 'arraybuffer';
+        mseWs = ws;
+
+        ws.onopen = () => tryPlayVideo(videoEl);
+        ws.onmessage = (ev) => {
+          if (!ev.data || ev.data.byteLength === 0) return;
+          if (!gotBytes) {
+            gotBytes = true;
+            clearTimeout(failTimer);
+            showToast('Hezarfen MSE H.264', false, 2400);
+          }
+          if (queue.length > 16) {
+            queue.splice(0, queue.length - 4);
+          }
+          queue.push(new Uint8Array(ev.data));
+          pump();
+        };
+        ws.onclose = () => {
+          clearTimeout(failTimer);
+          URL.revokeObjectURL(objUrl);
+          if (activeMode === 'mse') {
+            if (gotBytes) setTimeout(startMseStream, 700);
+            else startJpegFallback();
+          }
+        };
+        ws.onerror = () => { try { ws.close(); } catch (_) {} };
+      });
+    }
+
+    function fitCanvas() {
+      const vw = window.innerWidth || 1920;
+      const vh = window.innerHeight || 1080;
+      const sw = canvas.width || 1920;
+      const sh = canvas.height || 1080;
+      const sc = Math.min(vw / sw, vh / sh);
+      canvas.style.width = Math.round(sw * sc) + 'px';
+      canvas.style.height = Math.round(sh * sc) + 'px';
+    }
+    window.addEventListener('resize', fitCanvas);
+
+    function startJpegFallback() {
+      cleanupWebRTC(false);
+      cleanupMse();
+      activeMode = 'jpeg';
+      videoEl.style.display = 'none';
+      canvas.style.display = 'block';
+      showToast('Compatibility Mode (JPEG)', true, 2600);
+
+      let rendering = false;
+      let pending = null;
+      const img = new Image();
+
+      function drawBlob(blob) {
+        if (rendering) {
+          pending = blob;
+          return;
+        }
+        rendering = true;
+        const url = URL.createObjectURL(blob);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+            fitCanvas();
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          rendering = false;
+          if (jpegWs && jpegWs.readyState === WebSocket.OPEN) {
+            try { jpegWs.send('1'); } catch (_) {}
+          }
+          if (pending) {
+            const nxt = pending;
+            pending = null;
+            drawBlob(nxt);
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          rendering = false;
+        };
+        img.src = url;
+      }
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      jpegWs = new WebSocket(proto + '//' + location.host + '/ws-stream');
+      jpegWs.binaryType = 'arraybuffer';
+      jpegWs.onmessage = (ev) => {
+        if (ev.data && ev.data.byteLength > 0) {
+          drawBlob(new Blob([ev.data], { type: 'image/jpeg' }));
+        }
+      };
+      jpegWs.onclose = () => {
+        if (activeMode === 'jpeg') setTimeout(startJpegFallback, 1500);
+      };
+    }
+
+    window.addEventListener('beforeunload', () => {
+      if (webrtcSessionId && navigator.sendBeacon) {
+        navigator.sendBeacon('/api/webrtc/stop', JSON.stringify({ session_id: webrtcSessionId }));
+      }
+      cleanupWebRTC(false);
+      cleanupMse();
+    });
+
+    startWebRTC();
+  </script>
+</body>
+</html>

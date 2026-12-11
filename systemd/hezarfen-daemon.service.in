@@ -1,0 +1,14 @@
+[Unit]
+Description=Hezarfen Cast Screen Mirroring Daemon (WebRTC GPU H.264 / Chromecast / webOS / Miracast / DLNA)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+ExecStart=/usr/bin/python3 @INSTALL_DIR@/daemon/hezarfen_daemon.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
