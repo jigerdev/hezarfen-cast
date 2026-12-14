@@ -8,3 +8,4 @@ build/
 *.log
 lg_keys.json
 samsung_tokens.json
+dist/

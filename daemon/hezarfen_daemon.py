@@ -19,20 +19,26 @@ import os
 import re
 import ssl
 import sys
+import hmac
 import json
+import stat
 import time
 import uuid
 import shutil
 import struct
 import base64
 import hashlib
+import secrets
 import plistlib
 import select
 import socket
 import signal
+import tempfile
+import ipaddress
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,7 +52,29 @@ DBUS_SERVICE_NAME = "org.hezarfen.Cast1"
 DBUS_OBJECT_PATH = "/org/hezarfen/Cast1"
 DBUS_INTERFACE = "org.hezarfen.Cast1"
 
-STREAM_PORT = int(os.environ.get("HEZARFEN_PORT", "8989"))
+def _parse_stream_port():
+    try:
+        p = int(os.environ.get("HEZARFEN_PORT", "8989"))
+        if 1 <= p <= 65535:
+            return p
+    except Exception:
+        pass
+    return 8989
+
+
+def _resolve_hls_dir():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        try:
+            st = os.lstat(xdg)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                return os.path.join(xdg, "hezarfen-cast-hls")
+        except Exception:
+            pass
+    return tempfile.mkdtemp(prefix="hezarfen-cast-hls-")
+
+
+STREAM_PORT = _parse_stream_port()
 VAAPI_DEVICE = "/dev/dri/renderD128"
 DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if DAEMON_DIR not in sys.path:
@@ -64,7 +92,74 @@ WEB_RECEIVER_HTML = os.path.join(DAEMON_DIR, "web_receiver.html")
 CONFIG_DIR = os.path.expanduser("~/.config/hezarfen-cast")
 LG_KEYS_FILE = os.path.join(CONFIG_DIR, "lg_keys.json")
 SAMSUNG_TOKENS_FILE = os.path.join(CONFIG_DIR, "samsung_tokens.json")
-HLS_DIR = f"/tmp/hezarfen-cast-hls-{os.getuid()}"
+HLS_DIR = _resolve_hls_dir()
+_HLS_SAFE_FILE_RE = re.compile(r"^(stream\.m3u8|seg_\d{5}\.ts)$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _safe_urlopen(req, timeout=1.5):
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _is_valid_lan_ip(ip_str):
+    try:
+        addr = ipaddress.ip_address(str(ip_str).strip())
+    except Exception:
+        return False
+    return bool(
+        addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_unspecified
+    )
+
+
+def _is_safe_device_url(url, expected_host=None):
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.strip()
+    if not _is_valid_lan_ip(host):
+        return False
+    if expected_host and host != str(expected_host).strip():
+        return False
+    return True
+
+
+def _ensure_secure_hls_dir():
+    os.makedirs(HLS_DIR, mode=0o700, exist_ok=True)
+    st = os.lstat(HLS_DIR)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError("Insecure HLS directory ownership or type")
+    os.chmod(HLS_DIR, 0o700)
+
+
+def _cleanup_hls_files():
+    try:
+        st = os.lstat(HLS_DIR)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return
+        for fname in os.listdir(HLS_DIR):
+            if _HLS_SAFE_FILE_RE.fullmatch(fname):
+                try:
+                    os.unlink(os.path.join(HLS_DIR, fname))
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 def _log(msg):
@@ -133,12 +228,30 @@ def load_json_store(path):
 
 
 def save_json_store(path, data):
+    tmp_path = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        parent = os.path.dirname(path)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            raise
+        os.replace(tmp_path, path)
     except Exception:
-        pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 class MinimalWebSocket:
@@ -356,7 +469,7 @@ def get_all_lan_Subnets():
 
 
 def detect_default_audio_monitor():
-    """Detect PipeWire / PulseAudio default sink monitor source."""
+    """Detect PipeWire / PulseAudio default sink monitor source (never falls back to mic)."""
     env = os.environ.copy()
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:
@@ -377,7 +490,7 @@ def detect_default_audio_monitor():
                 return parts[1]
     except Exception:
         pass
-    return "default"
+    return ""
 
 
 def _en_only(_tr_text, en_text):
@@ -713,10 +826,12 @@ class StreamHandler(BaseHTTPRequestHandler):
 
     daemon_ref = None
     protocol_version = "HTTP/1.1"
+    timeout = 15
 
     def setup(self):
         try:
             self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.request.settimeout(self.timeout)
         except Exception:
             pass
         super().setup()
@@ -724,12 +839,65 @@ class StreamHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    @staticmethod
+    def _strip_host_port(host_hdr):
+        val = (host_hdr or "").strip()
+        if not val:
+            return ""
+        if val.startswith("["):
+            end = val.find("]")
+            if end > 1:
+                return val[1:end].lower()
+            return ""
+        if ":" in val:
+            return val.split(":", 1)[0].strip().lower()
+        return val.lower()
+
+    def _check_host_and_origin(self, daemon):
+        host_hdr = self.headers.get("Host", "").strip()
+        host_name = self._strip_host_port(host_hdr)
+        if daemon and host_name:
+            allowed = {h.lower() for h in daemon.get_allowed_hosts() if h}
+            if host_name not in allowed:
+                self._send_json(403, {"error": "forbidden host"})
+                return False
+        origin = self.headers.get("Origin", "").strip()
+        if origin:
+            if origin.lower() == "null":
+                self._send_json(403, {"error": "forbidden origin"})
+                return False
+            try:
+                parsed_org = urllib.parse.urlsplit(origin)
+            except Exception:
+                self._send_json(403, {"error": "forbidden origin"})
+                return False
+            org_host = (parsed_org.hostname or "").lower()
+            if parsed_org.scheme.lower() != "http" or not org_host:
+                self._send_json(403, {"error": "forbidden origin"})
+                return False
+            if host_name and org_host != host_name:
+                self._send_json(403, {"error": "forbidden origin"})
+                return False
+            if ":" in host_hdr and not host_hdr.startswith("["):
+                host_port = host_hdr.rsplit(":", 1)[-1]
+                org_port = str(parsed_org.port or 80)
+                if host_port.isdigit() and org_port != host_port:
+                    self._send_json(403, {"error": "forbidden origin"})
+                    return False
+        return True
+
+    def _extract_token(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        tok = (qs.get("k") or [""])[0].strip()
+        if tok:
+            return tok
+        return self.headers.get("X-Hezarfen-Token", "").strip()
+
     def _add_dlna_headers(self, content_type):
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.send_header("Pragma", "no-cache")
         self.send_header("Accept-Ranges", "none")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("transferMode.dlna.org", "Streaming")
         if content_type == "video/mp2t":
             self.send_header(
@@ -745,6 +913,15 @@ class StreamHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         path = self.path.split("?")[0]
+        daemon = self.daemon_ref
+        if not self._check_host_and_origin(daemon):
+            return
+        if path in ("/stream.ts", "/stream.mp4", "/stream.m3u8", "/stream.mjpeg"):
+            if not daemon or not daemon.is_cast_active() or not daemon.verify_session_token(self._extract_token()):
+                self.send_response(403)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
         if path == "/stream.ts":
             self.send_response(200)
             self._add_dlna_headers("video/mp2t")
@@ -756,13 +933,11 @@ class StreamHandler(BaseHTTPRequestHandler):
         elif path == "/stream.m3u8":
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Connection", "close")
             self.end_headers()
         elif path == "/stream.mjpeg":
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace;boundary=ffmpeg")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Connection", "close")
             self.end_headers()
         else:
@@ -777,18 +952,15 @@ class StreamHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self):
+        if not self._check_host_and_origin(self.daemon_ref):
+            return
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Connection", "close")
         self.end_headers()
 
@@ -798,22 +970,48 @@ class StreamHandler(BaseHTTPRequestHandler):
         if not daemon:
             self._send_json(503, {"error": "daemon unavailable"})
             return
+        if not self._check_host_and_origin(daemon):
+            return
 
-        clen = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(min(clen, 131072)) if clen > 0 else b"{}"
+        ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(415, {"error": "unsupported media type"})
+            return
+
+        try:
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self._send_json(400, {"error": "invalid content-length"})
+            return
+        if clen < 0:
+            self._send_json(400, {"error": "invalid content-length"})
+            return
+        if clen > 131072:
+            self._send_json(413, {"error": "payload too large"})
+            return
+
+        raw = self.rfile.read(clen) if clen > 0 else b"{}"
         try:
             body = json.loads(raw.decode("utf-8", errors="ignore")) if raw.strip() else {}
         except Exception:
-            body = {}
+            self._send_json(400, {"error": "invalid json"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "json object required"})
+            return
+
+        if not daemon.is_cast_active():
+            self._send_json(410, {"stopped": True, "error": "cast stopped"})
+            return
+        if not daemon.verify_session_token(self._extract_token()):
+            self._send_json(403, {"error": "unauthorized"})
+            return
 
         client_ip = self.client_address[0]
 
         if path == "/api/webrtc/start":
             if daemon.active_protocol in ("dlna", "airplay", "miracast"):
                 self._send_json(503, {"error": "different engine active"})
-                return
-            if daemon.status == "idle" and (time.time() - daemon.last_stop_ts) < 6.0:
-                self._send_json(410, {"stopped": True, "error": "cast stopped"})
                 return
             if not daemon.webrtc or not daemon.webrtc.available:
                 self._send_json(503, {"error": "webrtc unavailable"})
@@ -831,7 +1029,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 "session_id": sid,
                 "type": "offer",
                 "sdp": sdp,
-                "audio": bool(audio_enabled),
+                "audio": bool(audio_enabled and audio_src),
                 "quality": quality,
                 "config_epoch": daemon.config_epoch,
             })
@@ -867,6 +1065,8 @@ class StreamHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         daemon = self.daemon_ref
+        if not self._check_host_and_origin(daemon):
+            return
 
         if path in ("/", "/index.html"):
             try:
@@ -878,59 +1078,90 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             return
 
         if path == "/api/status":
-            state = daemon.get_state_dict() if daemon else {}
+            if not daemon or not daemon.verify_session_token(self._extract_token()):
+                self._send_json(403, {"error": "unauthorized"})
+                return
+            state = daemon.get_state_dict()
             body = json.dumps(state).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             return
 
-        # Apple TV / AirPlay 2 / Safari Live HLS Playlist & Segments
+        # Apple TV / AirPlay / Safari Live HLS Playlist & Segments
         if path == "/stream.m3u8" or path.startswith("/hls/"):
-            if daemon:
-                daemon.ensure_hls_stream()
-                daemon.notify_client_connected(self.client_address[0], path)
+            if not daemon or not daemon.is_cast_active():
+                self.send_response(410)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            tok = self._extract_token()
+            seg_name = ""
+            if path.startswith("/hls/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 3 and parts[0] == "hls":
+                    tok = tok or parts[1]
+                    seg_name = parts[2]
+                elif len(parts) == 2 and parts[0] == "hls":
+                    seg_name = parts[1]
+            if not daemon.verify_session_token(tok):
+                self.send_response(403)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            daemon.ensure_hls_stream()
+            daemon.notify_client_connected(self.client_address[0], path)
             if path == "/stream.m3u8":
                 m3u8_file = os.path.join(HLS_DIR, "stream.m3u8")
                 deadline = time.time() + 3.5
                 while not os.path.exists(m3u8_file) and time.time() < deadline:
                     time.sleep(0.15)
-                if os.path.exists(m3u8_file):
-                    with open(m3u8_file, "rb") as f:
-                        data = f.read()
+                try:
+                    fd = os.open(m3u8_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(fd, "rb") as f:
+                        data = f.read(262144)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/vnd.apple.mpegurl")
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("Cache-Control", "no-cache, no-store")
-                    self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                except Exception:
+                    pass
             else:
-                seg_name = os.path.basename(path)
-                seg_file = os.path.join(HLS_DIR, seg_name)
-                if os.path.exists(seg_file):
-                    with open(seg_file, "rb") as f:
-                        data = f.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "video/mp2t")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(data)
-                    return
+                if re.fullmatch(r"seg_\d{5}\.ts", seg_name):
+                    seg_file = os.path.join(HLS_DIR, seg_name)
+                    try:
+                        fd = os.open(seg_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                        with os.fdopen(fd, "rb") as f:
+                            st_f = os.fstat(f.fileno())
+                            if stat.S_ISREG(st_f.st_mode):
+                                data = f.read()
+                                self.send_response(200)
+                                self.send_header("Content-Type", "video/mp2t")
+                                self.send_header("Content-Length", str(len(data)))
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                self.wfile.write(data)
+                                return
+                    except Exception:
+                        pass
             self.send_response(404)
             self.send_header("Connection", "close")
             self.end_headers()
@@ -938,11 +1169,17 @@ class StreamHandler(BaseHTTPRequestHandler):
 
         # Hardware-Accelerated MSE fMP4 over Binary WebSocket (Fallback when WebRTC is unsupported)
         if path == "/ws-fmp4" and "websocket" in self.headers.get("Upgrade", "").lower():
-            if (
-                not daemon
-                or daemon.active_protocol in ("dlna", "airplay", "miracast")
-                or (daemon.status == "idle" and (time.time() - daemon.last_stop_ts) < 6.0)
-            ):
+            if not daemon or not daemon.is_cast_active():
+                self.send_response(410)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if not daemon.verify_session_token(self._extract_token()):
+                self.send_response(403)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if daemon.active_protocol in ("dlna", "airplay", "miracast"):
                 self.send_response(503)
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -952,11 +1189,17 @@ class StreamHandler(BaseHTTPRequestHandler):
 
         # Legacy Binary WebSocket JPEG Stream (Last-resort fallback for non-WebRTC/non-MSE TVs)
         if path == "/ws-stream" and "websocket" in self.headers.get("Upgrade", "").lower():
-            if (
-                not daemon
-                or daemon.active_protocol in ("dlna", "airplay", "miracast")
-                or (daemon.status == "idle" and (time.time() - daemon.last_stop_ts) < 6.0)
-            ):
+            if not daemon or not daemon.is_cast_active():
+                self.send_response(410)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if not daemon.verify_session_token(self._extract_token()):
+                self.send_response(403)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if daemon.active_protocol in ("dlna", "airplay", "miracast"):
                 self.send_response(503)
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -968,10 +1211,15 @@ class StreamHandler(BaseHTTPRequestHandler):
         if path == "/frame.jpg":
             if (
                 not daemon
-                or daemon.status not in ("connecting", "casting")
+                or not daemon.is_cast_active()
                 or daemon.active_protocol in ("dlna", "airplay", "miracast")
             ):
-                self.send_response(503)
+                self.send_response(410)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if not daemon.verify_session_token(self._extract_token()):
+                self.send_response(403)
                 self.send_header("Connection", "close")
                 self.end_headers()
                 return
@@ -994,15 +1242,19 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(frame_bytes)))
             self.send_header("X-Frame-Seq", str(seq))
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(frame_bytes)
             self.wfile.flush()
             return
 
         if path in ("/stream.ts", "/stream.mp4", "/stream.mjpeg", "/stream.aac"):
-            if not daemon or daemon.status not in ("connecting", "casting"):
-                self.send_response(503)
+            if not daemon or not daemon.is_cast_active():
+                self.send_response(410)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if not daemon.verify_session_token(self._extract_token()):
+                self.send_response(403)
                 self.send_header("Connection", "close")
                 self.end_headers()
                 return
@@ -1213,7 +1465,7 @@ class StreamHandler(BaseHTTPRequestHandler):
         if use_vaapi:
             cmd += ["-vaapi_device", VAAPI_DEVICE]
 
-        if audio_enabled:
+        if audio_enabled and audio_src:
             cmd += [
                 "-f", "pulse", "-fragment_size", "2048", "-thread_queue_size", "128", "-i", audio_src,
             ]
@@ -1442,7 +1694,8 @@ class StreamHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/stream.aac":
-            if not audio_enabled:
+            audio_src = detect_default_audio_monitor() if audio_enabled else ""
+            if not audio_enabled or not audio_src:
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
@@ -1451,11 +1704,9 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "audio/aac")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Connection", "close")
             self.end_headers()
 
-            audio_src = detect_default_audio_monitor()
             cmd = [
                 "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
                 "-fflags", "nobuffer", "-flags", "+low_delay",
@@ -1612,6 +1863,7 @@ class HezarfenCastDaemon(dbus.service.Object):
         self.last_stop_ts = 0.0
         self.last_config_ts = 0.0
         self.config_epoch = 0
+        self.session_token = ""
         self._stats_state = {}
         self.device_last_seen = {}
         self.webrtc = (
@@ -1646,6 +1898,31 @@ class HezarfenCastDaemon(dbus.service.Object):
             threading.Thread(target=self._run_full_scan, daemon=True).start()
         return True
 
+    def is_cast_active(self):
+        with self.lock:
+            return self.status in ("connecting", "casting")
+
+    def get_session_token(self):
+        with self.lock:
+            return self.session_token
+
+    def verify_session_token(self, candidate):
+        with self.lock:
+            tok = self.session_token
+        if not tok or not candidate:
+            return False
+        return hmac.compare_digest(str(candidate), tok)
+
+    def get_allowed_hosts(self):
+        hosts = {"127.0.0.1", "localhost", "::1"}
+        with self.lock:
+            if self.lan_ip:
+                hosts.add(self.lan_ip)
+        for ip, _prefix in get_all_lan_Subnets():
+            if ip:
+                hosts.add(ip)
+        return hosts
+
     def _on_webrtc_client_change(self, client_ip, connected):
         if connected:
             self.notify_client_connected(client_ip, "/api/webrtc/start")
@@ -1663,6 +1940,7 @@ class HezarfenCastDaemon(dbus.service.Object):
             elif self.status == "connecting":
                 web_state = "connecting"
         mode_tag = "WebRTC GPU H.264 / MSE fMP4" if (self.webrtc and self.webrtc.available) else "MSE GPU H.264 / HLS"
+        tok_q = f"/?k={self.session_token}" if (self.status in ("connecting", "casting") and self.session_token) else ""
         self.devices[web_id] = {
             "id": web_id,
             "name": _en_only(
@@ -1674,7 +1952,7 @@ class HezarfenCastDaemon(dbus.service.Object):
             "address": self.lan_ip,
             "port": STREAM_PORT,
             "state": web_state,
-            "details": f"http://{self.lan_ip}:{STREAM_PORT} • {mode_tag}",
+            "details": f"http://{self.lan_ip}:{STREAM_PORT}{tok_q} • {mode_tag}",
             "control_url": "",
         }
 
@@ -1863,17 +2141,14 @@ class HezarfenCastDaemon(dbus.service.Object):
             return self.latest_frame_bytes, self.latest_frame_seq
 
     def ensure_hls_stream(self):
-        """Start hardware-accelerated VA-API HLS segmenter for Apple TV / AirPlay 2 / Safari."""
+        """Start hardware-accelerated VA-API HLS segmenter for Apple TV / AirPlay / Safari."""
         with self.lock:
             self.last_hls_request_ts = time.time()
             if self.hls_proc and self.hls_proc.poll() is None:
                 return
-            os.makedirs(HLS_DIR, exist_ok=True)
-            for fname in os.listdir(HLS_DIR):
-                try:
-                    os.unlink(os.path.join(HLS_DIR, fname))
-                except Exception:
-                    pass
+            _ensure_secure_hls_dir()
+            _cleanup_hls_files()
+            tok = self.session_token
             mon = self.get_selected_monitor_geometry()
             w, h, x, y = mon["width"], mon["height"], mon["x"], mon["y"]
             win_id = mon.get("window_id", "")
@@ -1897,7 +2172,7 @@ class HezarfenCastDaemon(dbus.service.Object):
                 cmd += ["-window_id", win_id, "-i", display]
             else:
                 cmd += ["-video_size", f"{w}x{h}", "-i", f"{display}+{x},{y}"]
-            if self.audio_enabled:
+            if self.audio_enabled and audio_src:
                 cmd += ["-f", "pulse", "-i", audio_src]
             else:
                 cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
@@ -1939,7 +2214,7 @@ class HezarfenCastDaemon(dbus.service.Object):
                 "-hls_time", "1",
                 "-hls_list_size", "4",
                 "-hls_flags", "delete_segments+independent_segments+split_by_time",
-                "-hls_base_url", "/hls/",
+                "-hls_base_url", f"/hls/{tok}/" if tok else "/hls/",
                 "-hls_segment_filename", os.path.join(HLS_DIR, "seg_%05d.ts"),
                 os.path.join(HLS_DIR, "stream.m3u8"),
             ]
@@ -2060,16 +2335,6 @@ class HezarfenCastDaemon(dbus.service.Object):
 
     def notify_client_connected(self, client_ip, path):
         with self.lock:
-            if self.status == "idle" and path in ("/api/webrtc/start", "/ws-fmp4", "/ws-stream"):
-                self._ensure_builtin_devices()
-                self.status = "casting"
-                self.active_device_id = "web-receiver"
-                self.active_device_name = self.devices["web-receiver"]["name"]
-                self.active_protocol = "webreceiver"
-                self.last_error = ""
-                for d in self.devices.values():
-                    d["state"] = "casting" if d["id"] == "web-receiver" else "available"
-                self._schedule_emit_devices()
             if self.status not in ("connecting", "casting"):
                 return
             if path in ("/api/webrtc/start", "/ws-fmp4", "/ws-stream", "/stream.ts", "/stream.mp4", "/stream.mjpeg"):
@@ -2079,13 +2344,29 @@ class HezarfenCastDaemon(dbus.service.Object):
                 self.last_web_poll_ts = time.time()
 
     def record_client_stats(self, client_ip, stats):
+        if not isinstance(stats, dict):
+            return
+        def _num(val, cast=int, default=0):
+            try:
+                return cast(val)
+            except Exception:
+                return default
+        clean = {}
+        for k in ("fps", "dec", "drop", "lost", "nack", "pli", "frz"):
+            if k in stats:
+                clean[k] = _num(stats[k], float if k == "fps" else int, 0)
+        for k in ("impl", "res"):
+            if k in stats and isinstance(stats[k], str):
+                clean[k] = stats[k][:64]
         now = time.time()
         with self.lock:
+            if len(self._stats_state) >= 32 and client_ip not in self._stats_state:
+                self._stats_state.clear()
             prev = self._stats_state.get(client_ip)
             cnt = (prev["cnt"] + 1) if prev else 1
-            lost = stats.get("lost", 0) or 0
-            drop = stats.get("drop", 0) or 0
-            frz = stats.get("frz", 0) or 0
+            lost = clean.get("lost", 0)
+            drop = clean.get("drop", 0)
+            frz = clean.get("frz", 0)
             changed = (
                 prev is None
                 or cnt <= 2
@@ -2096,7 +2377,7 @@ class HezarfenCastDaemon(dbus.service.Object):
             )
             if changed:
                 self._stats_state[client_ip] = {"cnt": cnt, "ts": now, "lost": lost, "drop": drop, "frz": frz}
-                _log(f"client-stats ({client_ip}): {json.dumps(stats, ensure_ascii=False)}")
+                _log(f"client-stats ({client_ip}): {json.dumps(clean, ensure_ascii=False)[:512]}")
             else:
                 prev["cnt"] = cnt
 
@@ -2251,7 +2532,11 @@ Gtk.main()
                 "audio_enabled": bool(self.audio_enabled),
                 "quality": self.quality,
                 "encoder": detect_gpu_label(),
-                "stream_url": f"http://{self.lan_ip}:{STREAM_PORT}",
+                "stream_url": (
+                    f"http://{self.lan_ip}:{STREAM_PORT}/?k={self.session_token}"
+                    if (self.status in ("connecting", "casting") and self.session_token)
+                    else f"http://{self.lan_ip}:{STREAM_PORT}"
+                ),
                 "lan_ip": self.lan_ip,
                 "device_count": len(self.devices),
                 "engine_count": len(ENGINE_CATALOG),
@@ -2649,9 +2934,11 @@ Gtk.main()
                 pass
 
     def _parse_upnp_description(self, loc_url, fallback_ip):
+        if not _is_safe_device_url(loc_url, expected_host=fallback_ip):
+            return
         try:
             req = urllib.request.Request(loc_url, headers={"User-Agent": "Hezarfen-Cast/1.0"})
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with _safe_urlopen(req, timeout=1.5) as resp:
                 xml_bytes = resp.read(65536)
             xml_text = xml_bytes.decode("utf-8", errors="ignore")
             xml_clean = re.sub(r'\s+xmlns(:[a-zA-Z0-9_-]+)?="[^"]*"', "", xml_text)
@@ -2672,7 +2959,9 @@ Gtk.main()
                 if "AVTransport" in stype:
                     ctrl = (srv.findtext("controlURL") or "").strip()
                     if ctrl:
-                        control_url = urllib.parse.urljoin(loc_url, ctrl)
+                        cand_ctrl = urllib.parse.urljoin(loc_url, ctrl)
+                        if _is_safe_device_url(cand_ctrl, expected_host=fallback_ip):
+                            control_url = cand_ctrl
                         break
 
             combined = f"{friendly} {manuf} {model} {device_type}"
@@ -3101,7 +3390,8 @@ Gtk.main()
         dev_id = dev["id"]
         target_ip = dev.get("address", "")
         local_ip = "127.0.0.1" if target_ip == "127.0.0.1" else get_lan_ip(target_ip)
-        web_url = f"http://{local_ip}:{STREAM_PORT}/?autostart=1&t={int(time.time() * 1000)}"
+        tok = self.get_session_token()
+        web_url = f"http://{local_ip}:{STREAM_PORT}/?autostart=1&k={tok}&t={int(time.time() * 1000)}"
         attempt_id = self.cast_attempt_id
 
         def worker():
@@ -3285,7 +3575,8 @@ Gtk.main()
         dev_id = dev["id"]
         target_ip = dev.get("address", "")
         local_ip = get_lan_ip(target_ip)
-        web_url = f"http://{local_ip}:{STREAM_PORT}/?autostart=1"
+        tok = self.get_session_token()
+        web_url = f"http://{local_ip}:{STREAM_PORT}/?autostart=1&k={tok}"
         attempt_id = self.cast_attempt_id
 
         def worker():
@@ -3347,7 +3638,9 @@ Gtk.main()
         dev_id = dev["id"]
         target_ip = dev.get("address", "")
         local_ip = get_lan_ip(target_ip)
-        stream_url = f"http://{local_ip}:{STREAM_PORT}/stream.ts"
+        tok = self.get_session_token()
+        stream_url = f"http://{local_ip}:{STREAM_PORT}/stream.ts?k={tok}"
+        safe_stream_url = xml_escape(stream_url)
         control_url = dev.get("control_url", "")
         attempt_id = self.cast_attempt_id
 
@@ -3359,7 +3652,7 @@ Gtk.main()
                         if d.get("address") == target_ip and d.get("control_url"):
                             ctrl = d["control_url"]
                             break
-            if not ctrl:
+            if not ctrl or not _is_safe_device_url(ctrl, expected_host=target_ip):
                 self._fail_cast_connection(dev_id, "DLNA control URL not found", attempt_id)
                 return
 
@@ -3370,7 +3663,7 @@ Gtk.main()
                 '&lt;item id="0" parentID="-1" restricted="1"&gt;'
                 '&lt;dc:title&gt;Hezarfen Cast&lt;/dc:title&gt;'
                 '&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;'
-                f'&lt;res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=8d700000000000000000000000000000"&gt;{stream_url}&lt;/res&gt;'
+                f'&lt;res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=8d700000000000000000000000000000"&gt;{safe_stream_url}&lt;/res&gt;'
                 '&lt;/item&gt;&lt;/DIDL-Lite&gt;'
             )
             set_uri_body = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -3378,7 +3671,7 @@ Gtk.main()
   <s:Body>
     <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
       <InstanceID>0</InstanceID>
-      <CurrentURI>{stream_url}</CurrentURI>
+      <CurrentURI>{safe_stream_url}</CurrentURI>
       <CurrentURIMetaData>{didl_metadata}</CurrentURIMetaData>
     </u:SetAVTransportURI>
   </s:Body>
@@ -3413,8 +3706,8 @@ Gtk.main()
                         },
                         method="POST",
                     )
-                    with urllib.request.urlopen(sreq, timeout=2.0) as sresp:
-                        sresp.read()
+                    with _safe_urlopen(sreq, timeout=2.0) as sresp:
+                        sresp.read(65536)
                 except Exception:
                     pass
                 for action, soap_xml in [("SetAVTransportURI", set_uri_body), ("Play", play_body)]:
@@ -3428,10 +3721,10 @@ Gtk.main()
                         },
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    with _safe_urlopen(req, timeout=6.0) as resp:
                         if resp.status >= 300:
                             raise RuntimeError(f"HTTP {resp.status}")
-                        resp.read()
+                        resp.read(65536)
                 self._confirm_cast_approved(dev_id, "", attempt_id)
             except Exception:
                 self._fail_cast_connection(dev_id, "DLNA renderer rejected connection", attempt_id)
@@ -3441,7 +3734,8 @@ Gtk.main()
 
     def _stop_dlna_cast(self, dev):
         control_url = dev.get("control_url", "")
-        if not control_url:
+        target_ip = dev.get("address", "")
+        if not control_url or not _is_safe_device_url(control_url, expected_host=target_ip or None):
             return
         stop_body = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -3461,7 +3755,8 @@ Gtk.main()
                 },
                 method="POST",
             )
-            urllib.request.urlopen(req, timeout=1.5)
+            with _safe_urlopen(req, timeout=1.5) as resp:
+                resp.read(4096)
         except Exception:
             pass
 
@@ -3524,7 +3819,8 @@ Gtk.main()
                     last_ct = -1.0
                     self.last_stream_start_ts = 0.0
                     local_ip = get_lan_ip(target_ip)
-                    fresh_url = f"http://{local_ip}:{STREAM_PORT}/stream.mp4?t={int(now * 1000)}"
+                    tok = self.get_session_token()
+                    fresh_url = f"http://{local_ip}:{STREAM_PORT}/stream.mp4?k={tok}&t={int(now * 1000)}"
                     try:
                         mc.play_media(
                             fresh_url,
@@ -3549,8 +3845,9 @@ Gtk.main()
         port = int(dev.get("port", 8009) or 8009)
         local_ip = get_lan_ip(target_ip)
         ts_ms = int(time.time() * 1000)
-        web_url = f"http://{local_ip}:{STREAM_PORT}/?cast=1&t={ts_ms}"
-        stream_url = f"http://{local_ip}:{STREAM_PORT}/stream.mp4?t={ts_ms}"
+        tok = self.get_session_token()
+        web_url = f"http://{local_ip}:{STREAM_PORT}/?cast=1&k={tok}&t={ts_ms}"
+        stream_url = f"http://{local_ip}:{STREAM_PORT}/stream.mp4?k={tok}&t={ts_ms}"
         attempt_id = self.cast_attempt_id
 
         def worker():
@@ -3626,7 +3923,8 @@ Gtk.main()
         target_ip = dev.get("address", "")
         port = int(dev.get("port", 7000) or 7000)
         local_ip = get_lan_ip(target_ip)
-        hls_url = f"http://{local_ip}:{STREAM_PORT}/stream.m3u8"
+        tok = self.get_session_token()
+        hls_url = f"http://{local_ip}:{STREAM_PORT}/stream.m3u8?k={tok}"
         attempt_id = self.cast_attempt_id
 
         self.ensure_hls_stream()
@@ -3753,6 +4051,8 @@ Gtk.main()
 
                 # Wait up to 12 seconds for a matching Sink on com.deepin.Cooperation.NetworkDisplay
                 chosen_sink = sink_path if sink_path.startswith("/com/deepin/") else ""
+                want_mac = mac_or_ip.strip().lower() if ":" in mac_or_ip else ""
+                want_name = dev.get("name", "").strip().lower()
                 for _ in range(24):
                     with self.lock:
                         if self.cast_attempt_id != attempt_id or self.active_device_id != dev_id:
@@ -3761,8 +4061,20 @@ Gtk.main()
                         break
                     sinks = nd_props.Get("com.deepin.Cooperation.NetworkDisplay", "SinkList")
                     if sinks:
-                        chosen_sink = str(sinks[0])
-                        break
+                        for cand_path in sinks:
+                            cand_str = str(cand_path)
+                            try:
+                                sp_obj = sess_bus.get_object("com.deepin.Cooperation.NetworkDisplay", cand_str)
+                                sp_props = dbus.Interface(sp_obj, "org.freedesktop.DBus.Properties")
+                                sp_hw = str(sp_props.Get("com.deepin.Cooperation.NetworkDisplay.Sink", "HwAddress") or "").strip().lower()
+                                sp_nm = str(sp_props.Get("com.deepin.Cooperation.NetworkDisplay.Sink", "Name") or "").strip().lower()
+                                if (want_mac and sp_hw == want_mac) or (not want_mac and want_name and sp_nm == want_name):
+                                    chosen_sink = cand_str
+                                    break
+                            except Exception:
+                                continue
+                        if chosen_sink:
+                            break
                     nd_iface.Refresh()
                     time.sleep(0.5)
 
@@ -3770,9 +4082,11 @@ Gtk.main()
                     # Fallback seamlessly to WebRTC GPU H.264 on LG webOS if TV/Wi-Fi blocks P2P beacon
                     if "." in mac_or_ip and dev.get("brand") == "LG":
                         _log("Miracast P2P sink not found in 12s -> falling back to LG webOS WebRTC")
+                        with self.lock:
+                            self.active_protocol = "webos"
                         self._start_lg_webos_engine(dev)
                         return
-                    self._fail_cast_connection(dev_id, "No Miracast P2P sink found", attempt_id)
+                    self._fail_cast_connection(dev_id, "No matching Miracast P2P sink found", attempt_id)
                     return
 
                 with self.lock:
@@ -3845,7 +4159,7 @@ Gtk.main()
         ip = str(ip).strip()
         name = str(name).strip()
         protocol = str(protocol).strip().lower() or "auto"
-        if not ip:
+        if not ip or not _is_valid_lan_ip(ip):
             return dbus.String("")
         dev_id = self._probe_single_ip(ip, custom_name=name, forced_proto=protocol)
         return dbus.String(dev_id)
@@ -3881,7 +4195,8 @@ Gtk.main()
             def _reload_cc():
                 try:
                     local_ip = get_lan_ip(target_ip)
-                    stream_url = f"http://{local_ip}:{STREAM_PORT}/stream.mp4?t={int(time.time() * 1000)}"
+                    tok = self.get_session_token()
+                    stream_url = f"http://{local_ip}:{STREAM_PORT}/stream.mp4?k={tok}&t={int(time.time() * 1000)}"
                     mc = cast_ref.media_controller
                     mc.play_media(
                         stream_url,
@@ -3908,6 +4223,8 @@ Gtk.main()
     @dbus.service.method(DBUS_INTERFACE, in_signature="s", out_signature="(bs)")
     def StartCast(self, device_id):
         device_id = str(device_id).strip()
+        if self.is_cast_active():
+            self._teardown_active_cast(emit=False)
         with self.lock:
             self._ensure_builtin_devices()
             dev = self.devices.get(device_id)
@@ -3921,6 +4238,8 @@ Gtk.main()
             self.cast_attempt_id += 1
             attempt_id = self.cast_attempt_id
             self.last_stream_start_ts = 0.0
+            self.session_token = secrets.token_urlsafe(16)
+            tok = self.session_token
             # Stay in "connecting" (spinning) until the target TV/device approves!
             self.status = "connecting"
             self.active_device_id = dev["id"]
@@ -3949,20 +4268,19 @@ Gtk.main()
             ok, msg = self._start_miracast(dev)
         elif chosen_engine == "webreceiver":
             self._confirm_cast_approved(device_id, "", attempt_id)
-            ok, msg = True, f"Universal TV Receiver aktif: http://{self.lan_ip}:{STREAM_PORT}"
+            ok, msg = True, f"Universal TV Receiver aktif: http://{self.lan_ip}:{STREAM_PORT}/?k={tok}"
         else:
             self._fail_cast_connection(device_id, f"Unsupported engine: {chosen_engine}", attempt_id)
             return (dbus.Boolean(False), dbus.String(f"Unsupported engine: {chosen_engine}"))
 
         return (dbus.Boolean(ok), dbus.String(msg))
 
-    @dbus.service.method(DBUS_INTERFACE, in_signature="", out_signature="b")
-    def StopCast(self):
-        _log(f"StopCast called (was status={self.status}, device={self.active_device_id})")
+    def _teardown_active_cast(self, emit=True):
         with self.lock:
             self.stop_epoch += 1
             self.cast_attempt_id += 1
             self.last_stop_ts = time.time()
+            self.session_token = ""
             prev_dev = self.devices.get(self.active_device_id)
             self.status = "idle"
             self.active_device_id = ""
@@ -3982,6 +4300,7 @@ Gtk.main()
             self.active_miracast_sink_path = ""
 
         self.stop_all_stream_processes()
+        _cleanup_hls_files()
 
         if miracast_sink:
             def _stop_miracast(sink_p):
@@ -4050,7 +4369,13 @@ Gtk.main()
                     pass
             threading.Thread(target=_stop_cc, daemon=True).start()
 
-        self._schedule_emit_devices()
+        if emit:
+            self._schedule_emit_devices()
+
+    @dbus.service.method(DBUS_INTERFACE, in_signature="", out_signature="b")
+    def StopCast(self):
+        _log(f"StopCast called (was status={self.status}, device={self.active_device_id})")
+        self._teardown_active_cast(emit=True)
         return dbus.Boolean(True)
 
     # -------------------- D-Bus Signals --------------------
@@ -4066,6 +4391,7 @@ Gtk.main()
 
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    dbus.mainloop.glib.threads_init()
     bus = dbus.SessionBus()
     try:
         bus_name = dbus.service.BusName(
@@ -4081,12 +4407,20 @@ def main():
 
     loop = GLib.MainLoop()
 
-    def shutdown_handler(signum, frame):
-        daemon.stop_all_stream_processes()
+    def _on_shutdown():
+        try:
+            daemon.StopCast()
+        except Exception:
+            pass
+        try:
+            daemon.http_server.shutdown()
+        except Exception:
+            pass
         loop.quit()
+        return False
 
-    signal.signal(signal.SIGINT, shutdown_handler)
-    signal.signal(signal.SIGTERM, shutdown_handler)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _on_shutdown)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _on_shutdown)
     loop.run()
 
 

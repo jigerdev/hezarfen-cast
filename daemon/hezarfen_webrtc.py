@@ -209,7 +209,7 @@ class WebRTCSession:
             if crop is not None:
                 x, y, w, h = crop
             else:
-                _log(f"window {win_id} not viewable; falling back to monitor region {w}x{h}+{x}+{y}")
+                raise RuntimeError("Selected window is not viewable")
 
         # Clamp strictly within X11 root bounds so XShmGetImage never throws fatal BadMatch
         rw, rh = _get_x11_root_size()
@@ -218,10 +218,10 @@ class WebRTCSession:
         ex = x + max(64, w) - 1
         ey = y + max(64, h) - 1
         if rw > 0 and rh > 0:
-            sx = min(sx, max(0, rw - 64))
-            sy = min(sy, max(0, rh - 64))
-            ex = min(ex, rw - 1)
-            ey = min(ey, rh - 1)
+            sx = max(0, min(sx, max(0, rw - 64)))
+            sy = max(0, min(sy, max(0, rh - 64)))
+            ex = max(sx + 63, min(ex, rw - 1))
+            ey = max(sy + 63, min(ey, rh - 1))
         cap_w = max(64, ex - sx + 1)
         cap_h = max(64, ey - sy + 1)
         src = f"ximagesrc use-damage=false show-pointer=true startx={sx} starty={sy} endx={ex} endy={ey}"

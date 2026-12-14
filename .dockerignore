@@ -1,0 +1,7 @@
+.git
+dist
+docs
+audit-reports
+__pycache__
+*.pyc
+*.log

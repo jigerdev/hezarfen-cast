@@ -133,6 +133,7 @@ EOF
 [D-BUS Service]
 Name=org.hezarfen.Cast1
 Exec=/usr/bin/python3 ${INSTALL_DIR}/daemon/hezarfen_daemon.py
+SystemdService=hezarfen-daemon.service
 EOF
 
   # Systemd user services
@@ -146,12 +147,12 @@ EOF
   # Optional Deepin 25 native Dock plugin
   if [[ "$WANT_DEEPIN_DOCK" -eq 1 ]] && [[ -x /usr/libexec/trayplugin-loader ]]; then
     log "Building optional Deepin 25 native Dock plugin..."
-    local bdir="/tmp/hezarfen-dock-build-${uid_num}"
-    rm -rf "$bdir"
+    local bdir
+    bdir="$(mktemp -d)"
+    trap 'rm -rf "$bdir"' RETURN
     cmake -S "${REPO_DIR}/plugins/deepin-dock" -B "$bdir" -DCMAKE_BUILD_TYPE=Release
     cmake --build "$bdir" -j"$(nproc)"
     cp -a "${bdir}/libhezarfen-dock-plugin.so" "${INSTALL_DIR}/plugins/"
-    rm -rf "$bdir"
     sed "s|@INSTALL_DIR@|${INSTALL_DIR}|g; s|@UID@|${uid_num}|g" \
       "${REPO_DIR}/systemd/hezarfen-deepin-dock.service.in" > "${SYSTEMD_DIR}/hezarfen-deepin-dock.service"
   fi
@@ -165,13 +166,16 @@ enable_services() {
 
   systemctl --user daemon-reload
   systemctl --user enable --now hezarfen-daemon.service
+  systemctl --user try-restart hezarfen-daemon.service
 
   if [[ "$WANT_DEEPIN_DOCK" -eq 1 ]] && [[ -f "${SYSTEMD_DIR}/hezarfen-deepin-dock.service" ]]; then
     systemctl --user disable --now hezarfen-tray.service 2>/dev/null || true
     systemctl --user enable --now hezarfen-deepin-dock.service
+    systemctl --user try-restart hezarfen-deepin-dock.service
     log "Deepin 25 Dock plugin + daemon enabled and running!"
   else
     systemctl --user enable --now hezarfen-tray.service
+    systemctl --user try-restart hezarfen-tray.service
     log "Universal Linux Tray + daemon enabled and running!"
   fi
 }

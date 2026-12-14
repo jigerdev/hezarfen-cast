@@ -97,7 +97,7 @@
     // Keep Chromecast / Android TV cast_shell alive when launched via DashCast (force=True)
     if (location.search.indexOf('cast=1') !== -1 || /CrKey/i.test(navigator.userAgent)) {
       const castScript = document.createElement('script');
-      castScript.src = '//www.gstatic.com/cast/sdk/libs/receiver/2.0.0/cast_receiver.js';
+      castScript.src = 'https://www.gstatic.com/cast/sdk/libs/receiver/2.0.0/cast_receiver.js';
       castScript.onload = () => {
         try {
           if (window.cast && cast.receiver && cast.receiver.CastReceiverManager) {
@@ -132,6 +132,27 @@
     let mseSource = null;
     let jpegWs = null;
     let wantAudio = true;
+    let jpegRetries = 0;
+
+    const SESSION_TOKEN = new URLSearchParams(location.search).get('k') || '';
+
+    function withToken(url) {
+      if (!SESSION_TOKEN) return url;
+      const sep = url.indexOf('?') === -1 ? '?' : '&';
+      return url + sep + 'k=' + encodeURIComponent(SESSION_TOKEN);
+    }
+
+    async function checkCastStillActive() {
+      if (!SESSION_TOKEN) return false;
+      try {
+        const r = await fetch(withToken('/api/status'), { cache: 'no-store' });
+        if (!r.ok) return false;
+        const st = await r.json();
+        return Boolean(st && st.status && st.status !== 'idle');
+      } catch (_) {
+        return false;
+      }
+    }
 
     function showToast(text, isWarn, autoHideMs) {
       toastText.textContent = text;
@@ -201,7 +222,7 @@
       if (sendStop && webrtcSessionId) {
         const sid = webrtcSessionId;
         try {
-          fetch('/api/webrtc/stop', {
+          fetch(withToken('/api/webrtc/stop'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ session_id: sid }),
@@ -242,6 +263,11 @@
     }
 
     async function startWebRTC() {
+      if (!SESSION_TOKEN) {
+        activeMode = 'stopped';
+        showToast('Open the URL from Hezarfen Cast to start mirroring', true, 0);
+        return;
+      }
       if (typeof window.RTCPeerConnection !== 'function') {
         startMseStream();
         return;
@@ -254,13 +280,14 @@
 
       let connectTimer = null;
       try {
-        const res = await fetch('/api/webrtc/start', {
+        const res = await fetch(withToken('/api/webrtc/start'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}',
           cache: 'no-store',
         });
-        if (res.status === 410) {
+        if (res.status === 401 || res.status === 403 || res.status === 410) {
+          activeMode = 'stopped';
           showToast('Casting Stopped', true, 0);
           cleanupWebRTC(false);
           return;
@@ -321,11 +348,17 @@
             if (!statusWatchTimer) {
               statusWatchTimer = setInterval(() => {
                 if (pc !== peer) return;
-                fetch('/api/status', { cache: 'no-store' })
-                  .then((r) => r.ok ? r.json() : null)
+                fetch(withToken('/api/status'), { cache: 'no-store' })
+                  .then((r) => {
+                    if (r.status === 401 || r.status === 403 || r.status === 410) {
+                      return { status: 'idle' };
+                    }
+                    return r.ok ? r.json() : null;
+                  })
                   .then((stObj) => {
                     if (!stObj || pc !== peer) return;
                     if (stObj.status === 'idle') {
+                      activeMode = 'stopped';
                       showToast('Casting Stopped', true, 0);
                       cleanupWebRTC(false);
                       return;
@@ -358,7 +391,7 @@
                     }
                   });
                   if (Object.keys(s).length > 0) {
-                    fetch('/api/webrtc/stats', {
+                    fetch(withToken('/api/webrtc/stats'), {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify(s),
@@ -383,7 +416,7 @@
         await peer.setLocalDescription(answer);
         await waitIceGathering(peer, 1200);
 
-        const ansRes = await fetch('/api/webrtc/answer', {
+        const ansRes = await fetch(withToken('/api/webrtc/answer'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -501,7 +534,7 @@
         });
 
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(proto + '//' + location.host + '/ws-fmp4');
+        const ws = new WebSocket(withToken(proto + '//' + location.host + '/ws-fmp4'));
         ws.binaryType = 'arraybuffer';
         mseWs = ws;
 
@@ -519,10 +552,16 @@
           queue.push(new Uint8Array(ev.data));
           pump();
         };
-        ws.onclose = () => {
+        ws.onclose = async () => {
           clearTimeout(failTimer);
           URL.revokeObjectURL(objUrl);
           if (activeMode === 'mse') {
+            const stillActive = await checkCastStillActive();
+            if (!stillActive) {
+              activeMode = 'stopped';
+              showToast('Casting Stopped', true, 0);
+              return;
+            }
             if (gotBytes) setTimeout(startMseStream, 700);
             else startJpegFallback();
           }
@@ -587,21 +626,34 @@
       }
 
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      jpegWs = new WebSocket(proto + '//' + location.host + '/ws-stream');
+      jpegWs = new WebSocket(withToken(proto + '//' + location.host + '/ws-stream'));
       jpegWs.binaryType = 'arraybuffer';
       jpegWs.onmessage = (ev) => {
         if (ev.data && ev.data.byteLength > 0) {
+          jpegRetries = 0;
           drawBlob(new Blob([ev.data], { type: 'image/jpeg' }));
         }
       };
-      jpegWs.onclose = () => {
-        if (activeMode === 'jpeg') setTimeout(startJpegFallback, 1500);
+      jpegWs.onclose = async () => {
+        if (activeMode === 'jpeg') {
+          const stillActive = await checkCastStillActive();
+          if (!stillActive || jpegRetries >= 5) {
+            activeMode = 'stopped';
+            showToast('Casting Stopped', true, 0);
+            return;
+          }
+          jpegRetries += 1;
+          setTimeout(startJpegFallback, 1500);
+        }
       };
     }
 
     window.addEventListener('beforeunload', () => {
       if (webrtcSessionId && navigator.sendBeacon) {
-        navigator.sendBeacon('/api/webrtc/stop', JSON.stringify({ session_id: webrtcSessionId }));
+        navigator.sendBeacon(
+          withToken('/api/webrtc/stop'),
+          new Blob([JSON.stringify({ session_id: webrtcSessionId })], { type: 'application/json' })
+        );
       }
       cleanupWebRTC(false);
       cleanupMse();

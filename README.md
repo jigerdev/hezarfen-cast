@@ -65,6 +65,22 @@ Linux has long lacked a fast, reliable, AirPlay-class screen mirroring experienc
 
 ---
 
+## How It Compares
+
+| Feature / Experience | Hezarfen Cast (Linux) | Closed-Ecosystem Desktop Cast | Proprietary PC Wireless Display | Legacy Linux Cast Tools |
+| :--- | :--- | :--- | :--- | :--- |
+| **Mixed-Brand Smart TV Support** | **LG webOS, Android TV / Google TV, Samsung Tizen, DLNA, Miracast & browsers** | Vendor-locked receiver hardware | Miracast-only receiver & compatible Wi-Fi chipset | Single-protocol only |
+| **Zero-App Browser Receiver** *(Phones, Tablets, Any TV)* | **Built-in (`WebRTC → MSE fMP4 → JPEG`)** | Requires licensed receiver / app | No browser mode | High-lag MJPEG or none |
+| **Real-Time Low-Latency Transport** | **GPU H.264 WebRTC (VA-API / NVENC / x264) + 48 kHz Opus (UDP/SRTP, NACK & PLI)** | Proprietary hardware stream (ecosystem-locked) | Wi-Fi Direct H.264 (driver & interference sensitive) | 2–6 s HTTP buffering or blurry CPU MJPEG |
+| **Automatic Fallback Cascade** | **3-tier automatic (`WebRTC → MSE fMP4 → JPEG`)** | All-or-nothing | Fails if P2P handshake fails | Manual setup |
+| **Non-16:9 Aspect Ratio & Window Mirroring** | **True letterbox/pillarbox (`16:10`, ultrawide, portrait, single window) + live switching** | Fixed to ecosystem scaling | Often stretches or resets display resolution | Frequent cropping / stretching |
+| **Privacy, Telemetry & Security** | **Per-session token (`?k=...`), idle-locked capture, zero telemetry, auditable GPLv3 source** | Closed-source proprietary stack | Closed-source proprietary stack | Often unauthenticated LAN streams |
+| **Packaging & Cost** | **Free & Open Source (GPLv3) — `.deb`, `.rpm`, `.tar.gz` & OCI container** | Proprietary hardware lock-in | Commercial OS license | Unmaintained scripts |
+
+*Comparison evaluates architectural capabilities across common proprietary desktop casting ecosystems and open-source alternatives.*
+
+---
+
 ## Supported TVs & Receivers
 
 | Target Device / Platform | Primary Protocol | Transport & Audio | Notes |
@@ -87,6 +103,21 @@ Linux has long lacked a fast, reliable, AirPlay-class screen mirroring experienc
 git clone https://github.com/jigerdev/hezarfen-cast.git
 cd hezarfen-cast
 ./install.sh
+```
+
+### Pre-built Packages (Releases & GitHub Packages)
+
+Download ready-to-install `.deb`, `.rpm`, and `.tar.gz` bundles from [**GitHub Releases**](https://github.com/jigerdev/hezarfen-cast/releases) or pull the container image from **GitHub Packages**:
+
+```bash
+# Debian / Ubuntu / Deepin (.deb)
+sudo apt install ./hezarfen-cast_*_all.deb
+
+# Fedora / RHEL / openSUSE (.rpm)
+sudo dnf install ./hezarfen-cast-*.noarch.rpm
+
+# Container image (GHCR)
+docker pull ghcr.io/jigerdev/hezarfen-cast:latest
 ```
 
 ### Optional: Native Deepin 25 Dock & Quick Panel Plugin
@@ -174,6 +205,7 @@ Hezarfen Cast automatically selects the best H.264 encoder available on your mac
   # Example (UFW - restrict to your local subnet):
   sudo ufw allow from 192.168.0.0/16 to any port 8989 proto tcp
   ```
+- **Security:** Streams and signaling endpoints are protected by a per-session cryptographic token (`?k=...`) generated on `StartCast` and invalidated immediately on `StopCast`. While idle, all capture endpoints return `410`/`403` and refuse connections.
 - **TV Browser Audio Autoplay:** Some Smart TV browsers block unmuted video autoplay until a remote button is pressed. Hezarfen Cast starts video immediately and displays a **"Press OK / Click for Audio"** pill if needed.
 
 ---
