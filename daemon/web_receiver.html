@@ -546,8 +546,10 @@
             clearTimeout(failTimer);
             showToast('Hezarfen MSE H.264', false, 2400);
           }
-          if (queue.length > 16) {
-            queue.splice(0, queue.length - 4);
+          if (queue.length > 24) {
+            queue.length = 0;
+            try { ws.close(); } catch (_) {}
+            return;
           }
           queue.push(new Uint8Array(ev.data));
           pump();

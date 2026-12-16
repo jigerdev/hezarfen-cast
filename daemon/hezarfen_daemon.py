@@ -165,6 +165,27 @@ def _cleanup_hls_files():
 def _log(msg):
     print(f"[hezarfen-cast] {msg}", file=sys.stderr, flush=True)
 
+
+def _start_stderr_drain(proc, max_bytes=4096):
+    buf = bytearray()
+    if not proc or not proc.stderr:
+        return buf
+
+    def _drain():
+        try:
+            while True:
+                chunk = proc.stderr.read(1024)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    del buf[:-max_bytes]
+        except Exception:
+            pass
+
+    threading.Thread(target=_drain, daemon=True).start()
+    return buf
+
 ENGINE_CATALOG = [
     {
         "id": "auto",
@@ -795,7 +816,7 @@ def is_computer_or_non_tv(name="", model="", txt=""):
 def infer_brand(text):
     """Infer TV brand from friendly name, manufacturer, or model string."""
     t = (text or "").lower()
-    if "lg" in t or "webos" in t:
+    if re.search(r"\blg\b", t) or "webos" in t:
         return "LG"
     if "samsung" in t or "tizen" in t:
         return "Samsung"
@@ -1575,6 +1596,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 env=env,
                 bufsize=0,
             )
+            err_buf = _start_stderr_drain(proc)
             daemon.register_stream_process(proc, is_video_stream=True)
             fd = proc.stdout.fileno()
             while daemon.stop_epoch == stop_epoch:
@@ -1601,14 +1623,15 @@ class StreamHandler(BaseHTTPRequestHandler):
                     except Exception:
                         try:
                             proc.kill()
+                            proc.wait(timeout=0.5)
                         except Exception:
                             pass
                 try:
                     if proc.stderr:
-                        err_txt = proc.stderr.read(2048).decode("utf-8", errors="ignore").strip()
                         proc.stderr.close()
-                        if err_txt and proc.returncode not in (0, -15, -9, None):
-                            _log(f"ws-fmp4 ffmpeg ({proc.returncode}): {err_txt[-400:]}")
+                    err_txt = bytes(err_buf).decode("utf-8", errors="ignore").strip() if "err_buf" in locals() else ""
+                    if err_txt and proc.returncode not in (0, -15, -9, None):
+                        _log(f"ws-fmp4 ffmpeg ({proc.returncode}): {err_txt[-400:]}")
                 except Exception:
                     pass
             daemon.notify_client_disconnected(client_ip, "/ws-fmp4")
@@ -1648,7 +1671,6 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace;boundary=ffmpeg")
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Connection", "close")
             self.end_headers()
 
@@ -1758,6 +1780,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 env=env,
                 bufsize=0,
             )
+            err_buf = _start_stderr_drain(proc)
             if daemon:
                 daemon.register_stream_process(proc, is_video_stream=is_video_stream)
             fd = proc.stdout.fileno()
@@ -1803,14 +1826,14 @@ class StreamHandler(BaseHTTPRequestHandler):
                             pass
                 try:
                     if proc.stderr:
-                        err_txt = proc.stderr.read(2048).decode("utf-8", errors="ignore").strip()
                         proc.stderr.close()
-                        if (
-                            err_txt
-                            and proc.returncode not in (0, -15, -9, None)
-                            and "Broken pipe" not in err_txt
-                        ):
-                            _log(f"ffmpeg exit {proc.returncode}: {err_txt[-400:]}")
+                    err_txt = bytes(err_buf).decode("utf-8", errors="ignore").strip() if "err_buf" in locals() else ""
+                    if (
+                        err_txt
+                        and proc.returncode not in (0, -15, -9, None)
+                        and "Broken pipe" not in err_txt
+                    ):
+                        _log(f"ffmpeg exit {proc.returncode}: {err_txt[-400:]}")
                 except Exception:
                     pass
 
@@ -1864,6 +1887,7 @@ class HezarfenCastDaemon(dbus.service.Object):
         self.last_config_ts = 0.0
         self.config_epoch = 0
         self.session_token = ""
+        self._gpu_label = detect_gpu_label()
         self._stats_state = {}
         self.device_last_seen = {}
         self.webrtc = (
@@ -1984,6 +2008,7 @@ class HezarfenCastDaemon(dbus.service.Object):
             except Exception:
                 try:
                     p.kill()
+                    p.wait(timeout=0.5)
                 except Exception:
                     pass
 
@@ -2238,6 +2263,7 @@ class HezarfenCastDaemon(dbus.service.Object):
                     except Exception:
                         try:
                             p.kill()
+                            p.wait(timeout=0.5)
                         except Exception:
                             pass
 
@@ -2254,6 +2280,7 @@ class HezarfenCastDaemon(dbus.service.Object):
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=0.5)
                 except Exception:
                     pass
         try:
@@ -2298,6 +2325,7 @@ class HezarfenCastDaemon(dbus.service.Object):
             except Exception:
                 try:
                     p.kill()
+                    p.wait(timeout=0.5)
                 except Exception:
                     pass
 
@@ -2330,6 +2358,7 @@ class HezarfenCastDaemon(dbus.service.Object):
                 except Exception:
                     try:
                         p.kill()
+                        p.wait(timeout=0.5)
                     except Exception:
                         pass
 
@@ -2531,7 +2560,7 @@ Gtk.main()
                 "selected_monitor_label": mon_label,
                 "audio_enabled": bool(self.audio_enabled),
                 "quality": self.quality,
-                "encoder": detect_gpu_label(),
+                "encoder": self._gpu_label,
                 "stream_url": (
                     f"http://{self.lan_ip}:{STREAM_PORT}/?k={self.session_token}"
                     if (self.status in ("connecting", "casting") and self.session_token)
@@ -3855,7 +3884,13 @@ Gtk.main()
             try:
                 import pychromecast
                 from pychromecast.controllers.dashcast import DashCastController
-                cast = pychromecast.Chromecast(target_ip, port=port, timeout=5.0, retry_wait=1.5)
+                if hasattr(pychromecast, "get_chromecast_from_host"):
+                    cast = pychromecast.get_chromecast_from_host(
+                        (target_ip, port, None, None, dev.get("name", "Chromecast")),
+                        timeout=5.0,
+                    )
+                else:
+                    cast = pychromecast.Chromecast(target_ip, port=port, timeout=5.0, retry_wait=1.5)
                 cast.wait(timeout=6.0)
                 with self.lock:
                     if self.cast_attempt_id != attempt_id or self.active_device_id != dev_id:
@@ -3912,6 +3947,11 @@ Gtk.main()
                 ).start()
             except Exception as exc:
                 _log(f"chromecast error ({target_ip}): {exc}")
+                if cast is not None and self.active_chromecast is not cast:
+                    try:
+                        cast.disconnect(timeout=1.0)
+                    except Exception:
+                        pass
                 self._fail_cast_connection(dev_id, "Android TV / Chromecast failed to connect", attempt_id)
 
         threading.Thread(target=worker, daemon=True).start()

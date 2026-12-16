@@ -18,6 +18,7 @@
 #include <QProcess>
 #include <QFileInfo>
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusInterface>
 #include <QDBusArgument>
 #include <QDBusPendingCall>
@@ -610,11 +611,13 @@ void CastPopupApplet::setupUi()
     auto *statusTextLayout = new QVBoxLayout();
     statusTextLayout->setSpacing(2);
     m_statusTitleLabel = new QLabel(trEn("Ekran Yansıtma Hazır", "Screen Mirroring Ready"), statusFrame);
+    m_statusTitleLabel->setTextFormat(Qt::PlainText);
     QFont boldFont = DFontSizeManager::instance()->t6();
     boldFont.setWeight(QFont::DemiBold);
     m_statusTitleLabel->setFont(boldFont);
 
     m_statusSubLabel = new QLabel(m_encoderName, statusFrame);
+    m_statusSubLabel->setTextFormat(Qt::PlainText);
     m_statusSubLabel->setFont(DFontSizeManager::instance()->t9());
     m_statusSubLabel->setObjectName(QStringLiteral("subLabel"));
 
@@ -1071,9 +1074,10 @@ void CastPopupApplet::updateTopStatusUi()
 
 void CastPopupApplet::ensureDaemonRunning()
 {
-    QDBusInterface iface(kService, kPath, kInterface, QDBusConnection::sessionBus());
-    if (iface.isValid()) {
-        return;
+    if (auto *busIface = QDBusConnection::sessionBus().interface()) {
+        if (busIface->isServiceRegistered(kService)) {
+            return;
+        }
     }
     QProcess::startDetached(QStringLiteral("/usr/bin/systemctl"),
                             {QStringLiteral("--user"), QStringLiteral("start"), QStringLiteral("hezarfen-daemon.service")});
@@ -1380,7 +1384,20 @@ void CastPopupApplet::startCastToDevice(const QString &deviceId, const QString &
         QString errMsg = reply.errorMessage();
         if (!callFailed && !reply.arguments().isEmpty()) {
             const QVariant firstArg = reply.arguments().at(0);
-            if (firstArg.userType() == QMetaType::Bool && !firstArg.toBool()) {
+            if (firstArg.canConvert<QDBusArgument>()) {
+                const QDBusArgument arg = firstArg.value<QDBusArgument>();
+                if (arg.currentType() == QDBusArgument::StructureType) {
+                    bool okVal = true;
+                    QString retMsg;
+                    arg.beginStructure();
+                    arg >> okVal >> retMsg;
+                    arg.endStructure();
+                    if (!okVal) {
+                        callFailed = true;
+                        errMsg = retMsg;
+                    }
+                }
+            } else if (firstArg.userType() == QMetaType::Bool && !firstArg.toBool()) {
                 callFailed = true;
                 if (reply.arguments().size() > 1) {
                     errMsg = reply.arguments().at(1).toString();

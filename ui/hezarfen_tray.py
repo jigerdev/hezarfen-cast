@@ -14,11 +14,13 @@ import sys
 import json
 import time
 import signal
+import tempfile
 import argparse
 import webbrowser
 import subprocess
 
 import dbus
+import dbus.service
 import dbus.mainloop.glib
 import gi
 
@@ -41,6 +43,9 @@ except Exception:
 DBUS_SERVICE = "org.hezarfen.Cast1"
 DBUS_PATH = "/org/hezarfen/Cast1"
 DBUS_IFACE = "org.hezarfen.Cast1"
+TRAY_DBUS_SERVICE = "org.hezarfen.CastTray1"
+TRAY_DBUS_PATH = "/org/hezarfen/CastTray1"
+TRAY_DBUS_IFACE = "org.hezarfen.CastTray1"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(SCRIPT_DIR)
@@ -175,12 +180,30 @@ def _load_settings():
 
 
 def _save_settings(data):
+    tmp_path = None
     try:
-        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        parent = os.path.dirname(SETTINGS_FILE)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            raise
+        os.replace(tmp_path, SETTINGS_FILE)
     except Exception:
-        pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 def _resolve_icon(name, fallback_filename):
@@ -269,12 +292,14 @@ class HezarfenTrayApp:
                 self._on_state_changed,
                 signal_name="StateChanged",
                 dbus_interface=DBUS_IFACE,
+                bus_name=DBUS_SERVICE,
                 path=DBUS_PATH,
             )
             self.bus.add_signal_receiver(
                 self._on_devices_changed,
                 signal_name="DevicesChanged",
                 dbus_interface=DBUS_IFACE,
+                bus_name=DBUS_SERVICE,
                 path=DBUS_PATH,
             )
         except Exception:
@@ -510,15 +535,23 @@ class HezarfenTrayApp:
             self._apply_state(dict(self.iface.GetState()))
             self._apply_monitors([dict(m) for m in self.iface.GetMonitors()])
             self._apply_devices([dict(d) for d in self.iface.GetDevices()])
+        except dbus.DBusException:
+            self.iface = None
         except Exception:
             pass
 
     def _poll_state(self):
-        if self.iface:
-            try:
-                self._apply_state(dict(self.iface.GetState()))
-            except Exception:
-                pass
+        if not self.iface:
+            self._connect_dbus()
+            if self.iface:
+                self.refresh_all()
+            return True
+        try:
+            self._apply_state(dict(self.iface.GetState()))
+        except dbus.DBusException:
+            self.iface = None
+        except Exception:
+            pass
         return True
 
     def _on_state_changed(self, state):
@@ -750,6 +783,17 @@ class HezarfenTrayApp:
         GLib.timeout_add(1400, lambda: (btn.set_label("Copy"), False)[-1])
 
 
+class _TraySingleInstance(dbus.service.Object):
+    def __init__(self, bus_name, app):
+        super().__init__(bus_name, TRAY_DBUS_PATH)
+        self._app = app
+
+    @dbus.service.method(TRAY_DBUS_IFACE, in_signature="", out_signature="b")
+    def ShowWindow(self):
+        GLib.idle_add(self._app.show_control_window)
+        return dbus.Boolean(True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Hezarfen Cast - Universal Linux Screen Mirroring")
     parser.add_argument("--window", action="store_true", help="Open the control window immediately")
@@ -761,8 +805,28 @@ def main():
     )
     args = parser.parse_args()
 
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    tray_bus_name = None
+    try:
+        tray_bus_name = dbus.service.BusName(
+            TRAY_DBUS_SERVICE,
+            bus,
+            allow_replacement=False,
+            replace_existing=False,
+            do_not_queue=True,
+        )
+    except dbus.exceptions.NameExistsException:
+        try:
+            obj = bus.get_object(TRAY_DBUS_SERVICE, TRAY_DBUS_PATH)
+            dbus.Interface(obj, TRAY_DBUS_IFACE).ShowWindow()
+        except Exception:
+            pass
+        sys.exit(0)
+
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    HezarfenTrayApp(show_window=args.window, icon_style_override=args.icon_style)
+    app = HezarfenTrayApp(show_window=args.window, icon_style_override=args.icon_style)
+    _single_instance_obj = _TraySingleInstance(tray_bus_name, app)
     Gtk.main()
 
 

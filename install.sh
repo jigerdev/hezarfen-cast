@@ -66,7 +66,7 @@ install_deps() {
       gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gir1.2-gst-plugins-bad-1.0 \
       gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
       gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-x \
-      ffmpeg avahi-utils wmctrl xdotool x11-utils pulseaudio-utils
+      ffmpeg avahi-utils wmctrl xdotool x11-utils x11-xserver-utils pulseaudio-utils
     # Optional system tray indicator (best-effort; Gtk.StatusIcon fallback works if unavailable)
     $sudo_cmd apt-get install -y gir1.2-ayatanaappindicator3-0.1 2>/dev/null || \
       $sudo_cmd apt-get install -y gir1.2-appindicator3-0.1 2>/dev/null || true

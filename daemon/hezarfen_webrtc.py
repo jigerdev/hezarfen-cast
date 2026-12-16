@@ -34,8 +34,34 @@ try:
         and Gst.ElementFactory.find("nicesrc") is not None
         and Gst.ElementFactory.find("nicesink") is not None
     )
+    def _probe_gst_encoder(cand):
+        if Gst.ElementFactory.find(cand) is None:
+            return False
+        if cand == "x264enc":
+            return True
+        pipe = None
+        try:
+            pipe = Gst.parse_launch(
+                f"videotestsrc num-buffers=1 ! video/x-raw,width=64,height=64,format=NV12 ! {cand} ! fakesink"
+            )
+            bus = pipe.get_bus()
+            pipe.set_state(Gst.State.PLAYING)
+            msg = bus.timed_pop_filtered(
+                int(1.5 * Gst.SECOND),
+                Gst.MessageType.ERROR | Gst.MessageType.EOS,
+            )
+            return msg is not None and msg.type != Gst.MessageType.ERROR
+        except Exception:
+            return False
+        finally:
+            if pipe is not None:
+                try:
+                    pipe.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+
     for _cand in ("vah264enc", "nvh264enc", "x264enc"):
-        if Gst.ElementFactory.find(_cand) is not None:
+        if _probe_gst_encoder(_cand):
             GST_ENCODER_NAME = _cand
             break
 

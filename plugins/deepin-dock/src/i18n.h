@@ -7,11 +7,27 @@
 #include <QFile>
 #include <QDir>
 #include <QLocale>
+#include <chrono>
 
 namespace HezarfenI18n {
 
 inline bool isTurkishLocale()
 {
+    static bool hasCache = false;
+    static bool cachedValue = false;
+    static std::chrono::steady_clock::time_point lastCheck;
+    const auto now = std::chrono::steady_clock::now();
+    if (hasCache && (now - lastCheck) < std::chrono::seconds(5)) {
+        return cachedValue;
+    }
+
+    auto setCache = [&](bool val) {
+        hasCache = true;
+        cachedValue = val;
+        lastCheck = now;
+        return val;
+    };
+
     // 1. Check ~/.config/locale.conf and /etc/default/locale (updated live by Deepin Control Center)
     const QStringList confPaths = {
         QDir::homePath() + QStringLiteral("/.config/locale.conf"),
@@ -28,7 +44,7 @@ inline bool isTurkishLocale()
                     val.remove(QLatin1Char('"'));
                     val.remove(QLatin1Char('\''));
                     if (!val.isEmpty()) {
-                        return val.startsWith(QStringLiteral("tr"));
+                        return setCache(val.startsWith(QStringLiteral("tr")));
                     }
                 }
             }
@@ -39,12 +55,12 @@ inline bool isTurkishLocale()
     for (const char *var : {"LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"}) {
         const QString val = qEnvironmentVariable(var).trimmed().toLower();
         if (!val.isEmpty() && val != QStringLiteral("c") && val != QStringLiteral("posix")) {
-            return val.startsWith(QStringLiteral("tr"));
+            return setCache(val.startsWith(QStringLiteral("tr")));
         }
     }
 
     // 3. Fallback to QLocale::system()
-    return QLocale::system().name().startsWith(QStringLiteral("tr"), Qt::CaseInsensitive);
+    return setCache(QLocale::system().name().startsWith(QStringLiteral("tr"), Qt::CaseInsensitive));
 }
 
 inline QString trEn(const char *trText, const char *enText)

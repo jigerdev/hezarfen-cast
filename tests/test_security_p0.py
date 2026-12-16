@@ -289,6 +289,30 @@ class SecurityP0Tests(unittest.TestCase):
         code, _, _ = self._req("/hls/tok123/secret.txt")
         self.assertEqual(code, 404)
 
+    def test_infer_brand_word_boundary(self):
+        self.assertEqual(hd.infer_brand("Olga's TV"), "Smart TV")
+        self.assertEqual(hd.infer_brand("LG OLED C3"), "LG")
+        self.assertEqual(hd.infer_brand("webOS TV"), "LG")
+
+    def test_daemon_has_no_wildcard_cors(self):
+        with open(os.path.join(DAEMON_DIR, "hezarfen_daemon.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("Access-Control-Allow-Origin", src)
+
+    def test_stderr_drain_bounds_memory(self):
+        r_fd, w_fd = os.pipe()
+        os.write(w_fd, b"X" * 20000)
+        os.close(w_fd)
+        fake_proc = types.SimpleNamespace(stderr=os.fdopen(r_fd, "rb"))
+        buf = hd._start_stderr_drain(fake_proc, max_bytes=4096)
+        import time as _t
+        for _ in range(40):
+            if len(buf) == 4096:
+                break
+            _t.sleep(0.02)
+        fake_proc.stderr.close()
+        self.assertEqual(len(buf), 4096)
+
 
 if __name__ == "__main__":
     unittest.main()
